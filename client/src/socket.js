@@ -24,9 +24,18 @@ export default socket;*/
 import { io } from "socket.io-client";
 
 const socket = io(import.meta.env.VITE_API_URL, {
+  autoConnect: false,
+
+  transports: ["websocket", "polling"],
+
   withCredentials: true,
-  transports: ["polling", "websocket"],
-  autoConnect: true,
+
+  reconnection: true,
+  reconnectionAttempts: 5,
+  reconnectionDelay: 3000,
+  reconnectionDelayMax: 10000,
+
+  timeout: 20000,
 });
 
 export default socket;
