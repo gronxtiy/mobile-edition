@@ -9,20 +9,77 @@ const jwt = require("jsonwebtoken");
 const cookieParser = require("cookie-parser");
 //const nodemailer = require("nodemailer");
 const path = require("path");
-const cloudinary = require("./config/cloudinary");
 
 const upload = require("./middleware/upload");
-const cloudinaryTestRoute = require("./routes/cloudinaryTest");
-const uploadToCloudinary = require("./utils/uploadToCloudinary");
 const { Resend } = require("resend");
 const resend = new Resend(process.env.RESEND_API_KEY);
 const multer = require("multer");
+
+
+
+
+const statusUpload = require("./middleware/statusUpload");
+const uploadStatusToR2 = require("./utils/uploadStatusToR2");
+
+const {
+  r2,
+  testR2Connection,
+  bucketName,
+} = require("./r2");
+
+const {
+  DeleteObjectCommand,
+} = require("@aws-sdk/client-s3");
+
+
+const registerCourseR2UploadRoutes = require("./routes/courseR2Uploads");
 
 const recommender = require("./recommender");
 
 const http = require("http");
 const { Server } = require("socket.io");
 
+
+
+const MediaJob = require("./models/MediaJob");
+
+const {
+  createUploadUrl,
+  verifyUploadedObject,
+} = require("./utils/mediaUploadService");
+
+
+
+
+
+const CourseUploadSession = require("./models/CourseUploadSession");
+
+const {
+  createPublicUrl,
+} = require("./utils/courseR2Upload");
+
+
+
+
+const uploadToR2 = require("./utils/uploadToR2");  
+
+require("./workers/mediaWorker");
+
+const {
+  CHAT_IMAGE_MAX_BYTES,
+  CHAT_VIDEO_MAX_BYTES,
+  CHAT_AUDIO_MAX_BYTES,
+  CHAT_DOCUMENT_MAX_BYTES,
+  ALLOWED_TYPES,
+  createChatMediaKey,
+  startChatMultipartUpload,
+  createChatPartUrl,
+  completeChatMultipartUpload,
+  abortChatMultipartUpload,
+  deleteChatObject,
+} = require("./utils/chatR2Multipart");
+
+const INDIA_TIME_ZONE = "Asia/Kolkata";
 
 const app = express();
 const server = http.createServer(app);
@@ -68,10 +125,8 @@ const io = new Server(server, {
     methods: ["GET", "POST"],
     credentials: true,
   },
-  pingTimeout: 60000,
-  pingInterval: 25000,
-  connectTimeout: 45000,
 });
+
 
 
 io.on("connection", (socket) => {
@@ -106,7 +161,41 @@ mongoose.connect(process.env.MONGO_URI)
 
 
   
-app.use("/api/cloudinary", cloudinaryTestRoute);
+app.use("/api/r2-test", require("./routes/r2TestUpload"));
+
+
+
+
+
+
+function getMediaPublicUrl(key) {
+  if (!key) return "";
+
+  if (/^(https?:\/\/|data:)/i.test(key)) {
+    return key;
+  }
+
+  const baseUrl = process.env.R2_PUBLIC_BASE_URL;
+
+  if (!baseUrl) {
+    console.error("R2_PUBLIC_BASE_URL is missing");
+    return "";
+  }
+
+  return `${baseUrl.replace(/\/$/, "")}/${key.replace(/^\/+/, "")}`;
+}
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -306,7 +395,12 @@ savedCourses: [
 ],
 
 
-
+// Add this field
+phoneNumber: {
+  type: String,
+  default: "",
+  trim: true,
+}, 
 
 
 
@@ -344,37 +438,42 @@ const Recruiter = mongoose.model("Recruiter", RecruiterSchema);
 
 
 
-
-
-
 const authMiddleware = (req, res, next) => {
   console.log("========== AUTH CHECK ==========");
   console.log("Origin:", req.headers.origin);
-  console.log("Authorization:", req.headers.authorization);
-  console.log("Cookie:", req.headers.cookie);
+  console.log(
+    "Authorization header present:",
+    Boolean(req.headers.authorization)
+  );
 
   let token = null;
 
-  // 1. Try Bearer token
-  const authHeader = req.headers.authorization;
+  // 1. Try Bearer token first
+  const authHeader = req.headers.authorization || "";
 
-  if (authHeader && authHeader.startsWith("Bearer ")) {
-    token = authHeader.split(" ")[1];
-    console.log("✅ Using Bearer token");
+  if (authHeader.startsWith("Bearer ")) {
+    token = authHeader.slice(7).trim();
+    console.log("Using Bearer token");
   }
 
-  // 2. If no Bearer token, try cookie
+  // 2. Existing student/recruiter cookie
   if (!token && req.cookies?.userToken) {
     token = req.cookies.userToken;
-    console.log("✅ Using cookie token");
+    console.log("Using userToken cookie");
   }
 
-  // 3. No token
+  // 3. Admin login cookie
+  if (!token && req.cookies?.token) {
+    token = req.cookies.token;
+    console.log("Using token cookie");
+  }
+
+  // 4. No token received
   if (!token) {
-    console.log("❌ NO TOKEN RECEIVED");
+    console.log("No token received");
 
     return res.status(401).json({
-      message: "Not authenticated"
+      message: "Not authenticated",
     });
   }
 
@@ -384,18 +483,16 @@ const authMiddleware = (req, res, next) => {
       process.env.JWT_SECRET || "secret123"
     );
 
-    console.log("✅ TOKEN VERIFIED");
-    console.log("JWT:", decoded);
+    console.log("Token verified. Role:", decoded.role);
 
     req.user = decoded;
 
     next();
-
   } catch (err) {
-    console.log("❌ JWT ERROR:", err.message);
+    console.log("JWT verification error:", err.message);
 
     return res.status(401).json({
-      message: "Invalid or expired token"
+      message: "Invalid or expired token",
     });
   }
 };
@@ -403,26 +500,290 @@ const authMiddleware = (req, res, next) => {
 
 
 
-
-
 const studentOnly = (req, res, next) => {
   if (!req.user || req.user.role !== "student") {
-    return res.status(403).json({ message: "Only students allowed" });
+    return res.status(403).json({
+      message: "Only students allowed",
+    });
   }
   next();
 };
 
-
-
-
-
-// recruiter only middleware
 const recruiterOnly = (req, res, next) => {
   if (!req.user || req.user.role !== "recruiter") {
-    return res.status(403).json({ message: "Only recruiters allowed" });
+    return res.status(403).json({
+      message: "Only recruiters allowed",
+    });
   }
   next();
 };
+
+const adminOnly = (req, res, next) => {
+  if (!req.user || req.user.role !== "admin") {
+    return res.status(403).json({
+      message: "Only admin allowed",
+    });
+  }
+  next();
+};
+
+
+// ==========================================
+// CREATE DIRECT R2 UPLOAD URL
+// POST /api/student/media/upload-url
+// ==========================================
+app.post(
+  "/api/student/media/upload-url",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const userId = req.user.id || req.user._id;
+
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          message: "User ID is missing from the login token.",
+        });
+      }
+
+      const { mediaType, contentType, size } = req.body;
+
+      const result = await createUploadUrl({
+        userId: String(userId),
+        mediaType,
+        contentType,
+        size: Number(size),
+      });
+
+      return res.status(200).json({
+        success: true,
+        ...result,
+      });
+    } catch (error) {
+      console.error("Create media upload URL error:", error);
+
+      return res.status(400).json({
+        success: false,
+        message: error.message || "Could not create upload URL.",
+      });
+    }
+  }
+);
+
+
+
+// ==========================================
+// VERIFY R2 UPLOAD AND CREATE MEDIA JOB
+// POST /api/student/media/complete
+// ==========================================
+app.post(
+  "/api/student/media/complete",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const userId = req.user.id || req.user._id;
+
+      if (!userId) {
+        return res.status(401).json({
+          success: false,
+          message: "User ID is missing from the login token.",
+        });
+      }
+
+      const {
+        uploadId,
+        key,
+        expectedSize,
+        mediaType,
+        content,
+        visibility,
+        postCategory,
+        sharedToFeed,
+        schedule,
+        trimStart,
+        trimEnd,
+        selectedCoverTime,
+        videoMuted,
+      } = req.body;
+
+      if (!uploadId || !key || !mediaType) {
+        return res.status(400).json({
+          success: false,
+          message: "uploadId, key, and mediaType are required.",
+        });
+      }
+
+      if (!["image", "video"].includes(mediaType)) {
+  return res.status(400).json({
+    success: false,
+    message: "Invalid media type. Expected image or video.",
+  });
+}
+
+      // Ensure the key belongs to this user and matches the upload ID.
+       
+// Ensure the key belongs to this user and matches the upload ID.
+const filename = key.split("/").pop();
+
+const expectedPrefixes = [
+  `incoming/images/${userId}/`,
+  `incoming/videos/${userId}/`,
+  `incoming/reels/${userId}/`,
+];
+
+const validOwnerKey = expectedPrefixes.some((prefix) =>
+  key.startsWith(prefix)
+);
+
+if (
+  !validOwnerKey ||
+  !filename ||
+  !filename.startsWith(`${uploadId}.`)
+) {
+  return res.status(400).json({
+    success: false,
+    message: "Invalid upload key or upload ID.",
+  });
+}
+
+
+      // Make completion requests idempotent.
+      const existingJob = await MediaJob.findOne({ uploadId });
+
+      if (existingJob) {
+        if (
+          String(existingJob.userId) !== String(userId) ||
+          existingJob.originalKey !== key
+        ) {
+          return res.status(409).json({
+            success: false,
+            message: "Upload ID is already in use.",
+          });
+        }
+
+        return res.status(200).json({
+          success: true,
+          message: "This upload has already been submitted.",
+          jobId: existingJob._id,
+          status: existingJob.status,
+        });
+      }
+
+      // Verify that the file actually exists in R2.
+      const verified = await verifyUploadedObject({
+        key,
+        userId: String(userId),
+        expectedSize:
+          expectedSize === undefined ? undefined : Number(expectedSize),
+      });
+
+      const isImage = verified.mediaType === "image";
+const isVideo = verified.mediaType === "video";
+
+if (
+  (mediaType === "image" && !isImage) ||
+  (mediaType === "video" && !isVideo)
+) {
+  return res.status(400).json({
+    success: false,
+    message: "The uploaded file type does not match mediaType.",
+  });
+}
+      const finalCategory = postCategory || (mediaType === "reel" ? "reel" : "post");
+
+      if (!["post", "reel"].includes(finalCategory)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid post category.",
+        });
+      }
+
+      const finalVisibility = visibility || "public";
+
+      if (!["public", "private"].includes(finalVisibility)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid visibility.",
+        });
+      }
+
+      let scheduledDate = null;
+
+      if (schedule) {
+        scheduledDate = new Date(schedule);
+
+        if (Number.isNaN(scheduledDate.getTime())) {
+          return res.status(400).json({
+            success: false,
+            message: "Invalid scheduled date.",
+          });
+        }
+      }
+
+      const job = await MediaJob.create({
+        userId,
+        uploadId,
+        originalKey: key,
+        mediaType: verified.mediaType,
+        postCategory: finalCategory,
+        content: typeof content === "string" ? content.trim() : "",
+        visibility: finalVisibility,
+        sharedToFeed: Boolean(sharedToFeed),
+        schedule: scheduledDate,
+        trimStart: Number(trimStart) || 0,
+        trimEnd:
+          trimEnd === null || trimEnd === undefined || trimEnd === ""
+            ? null
+            : Number(trimEnd),
+        selectedCoverTime: Number(selectedCoverTime) || 1,
+        videoMuted: Boolean(videoMuted),
+        status: "uploaded",
+      });
+
+      return res.status(201).json({
+        success: true,
+        message: "Upload verified. Media processing has been queued.",
+        jobId: job._id,
+        status: job.status,
+      });
+    } catch (error) {
+      console.error("Complete media upload error:", error);
+
+      return res.status(400).json({
+        success: false,
+        message: error.message || "Could not complete media upload.",
+      });
+    }
+  }
+);
+
+
+
+
+
+
+
+
+
+
+
+
+
+registerCourseR2UploadRoutes(app, authMiddleware, studentOnly);
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 app.get("/api/recruiter/dashboard", authMiddleware, (req, res) => {
@@ -1717,6 +2078,7 @@ const JobApplicationSchema = new mongoose.Schema(
     studentSnapshot: {
       name: String,
       email: String,
+      phone: String, // ✅ Add this
       headline: String,
       location: String,
       about: String,
@@ -1744,6 +2106,2296 @@ const JobApplicationSchema = new mongoose.Schema(
 JobApplicationSchema.index({ jobId: 1, studentId: 1 }, { unique: true });
 
 const JobApplication = mongoose.model("JobApplication", JobApplicationSchema);
+
+
+
+
+// =====================================================
+// GRONXTIY RECRUITER-STUDENT MESSAGING + INTERVIEW + CALL
+// All models are defined in server.js
+// =====================================================
+
+// ================= CONVERSATION SCHEMA =================
+
+const RecruiterStudentConversationSchema = new mongoose.Schema(
+  {
+    studentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+
+    recruiterId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Recruiter",
+      required: true,
+    },
+
+    lastMessage: {
+      type: String,
+      default: "",
+    },
+
+    lastMessageAt: {
+      type: Date,
+      default: Date.now,
+    },
+
+    deletedByStudent: {
+      type: Boolean,
+      default: false,
+    },
+
+    deletedByRecruiter: {
+      type: Boolean,
+      default: false,
+    },
+  },
+  { timestamps: true }
+);
+
+RecruiterStudentConversationSchema.index(
+  { studentId: 1, recruiterId: 1 },
+  { unique: true }
+);
+
+const RecruiterStudentConversation =
+  mongoose.models.RecruiterStudentConversation ||
+  mongoose.model(
+    "RecruiterStudentConversation",
+    RecruiterStudentConversationSchema
+  );
+
+
+// ================= MESSAGE SCHEMA =================
+
+const RecruiterStudentMessageSchema = new mongoose.Schema(
+  {
+    conversationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "RecruiterStudentConversation",
+      required: true,
+      index: true,
+    },
+
+    senderId: {
+      type: mongoose.Schema.Types.ObjectId,
+      required: true,
+      refPath: "senderModel",
+    },
+
+    senderModel: {
+      type: String,
+      enum: ["User", "Recruiter"],
+      required: true,
+    },
+
+    senderRole: {
+      type: String,
+      enum: ["student", "recruiter"],
+      required: true,
+    },
+
+    messageType: {
+      type: String,
+      enum: ["text", "image", "video", "audio", "document", "call"],
+      default: "text",
+    },
+
+    text: {
+      type: String,
+      default: "",
+      maxlength: 5000,
+    },
+
+    image: { type: String, default: "" },
+    video: { type: String, default: "" },
+    audio: { type: String, default: "" },
+    document: { type: String, default: "" },
+
+    mediaKey: {
+  type: String,
+  default: "",
+},
+
+mediaSize: {
+  type: Number,
+  default: 0,
+},
+
+mediaMimeType: {
+  type: String,
+  default: "",
+},
+
+fileName: {
+  type: String,
+  default: "",
+},
+
+    read: {
+      type: Boolean,
+      default: false,
+    },
+
+    deletedFor: [{
+      type: mongoose.Schema.Types.ObjectId,
+    }],
+  },
+  { timestamps: true }
+);
+
+RecruiterStudentMessageSchema.index({
+  conversationId: 1,
+  createdAt: 1,
+});
+
+const RecruiterStudentMessage =
+  mongoose.models.RecruiterStudentMessage ||
+  mongoose.model(
+    "RecruiterStudentMessage",
+    RecruiterStudentMessageSchema
+  );
+
+
+// ================= INTERVIEW INVITATION SCHEMA =================
+
+const InterviewInvitationSchema = new mongoose.Schema(
+  {
+    applicationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "JobApplication",
+      required: true,
+      unique: true,
+    },
+
+    studentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+    },
+
+    recruiterId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Recruiter",
+      required: true,
+    },
+
+    jobId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Job",
+      required: true,
+    },
+
+    type: {
+      type: String,
+      enum: ["venue", "phone", "walk-in"],
+      required: true,
+    },
+
+    date: {
+      type: String,
+      default: "",
+    },
+
+    timeMode: {
+      type: String,
+      enum: ["single", "range"],
+      default: "single",
+    },
+
+    time: {
+      type: String,
+      default: "",
+    },
+
+    startTime: {
+      type: String,
+      default: "",
+    },
+
+    endTime: {
+      type: String,
+      default: "",
+    },
+
+    link: {
+      type: String,
+      default: "",
+    },
+
+    notes: {
+      type: String,
+      default: "",
+      maxlength: 3000,
+    },
+
+    callType: {
+      type: String,
+      enum: ["gronxtiy", "company"],
+      default: "gronxtiy",
+    },
+
+    status: {
+      type: String,
+      enum: ["scheduled", "cancelled", "completed"],
+      default: "scheduled",
+    },
+  },
+  { timestamps: true }
+);
+
+const InterviewInvitation =
+  mongoose.models.InterviewInvitation ||
+  mongoose.model("InterviewInvitation", InterviewInvitationSchema);
+
+
+// ================= CALL SESSION SCHEMA =================
+
+const CallSessionSchema = new mongoose.Schema(
+  {
+    conversationId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "RecruiterStudentConversation",
+      required: true,
+    },
+
+    callerId: {
+      type: mongoose.Schema.Types.ObjectId,
+      required: true,
+    },
+
+    callerRole: {
+      type: String,
+      enum: ["student", "recruiter"],
+      required: true,
+    },
+
+    receiverId: {
+      type: mongoose.Schema.Types.ObjectId,
+      required: true,
+    },
+
+    receiverRole: {
+      type: String,
+      enum: ["student", "recruiter"],
+      required: true,
+    },
+
+    callType: {
+      type: String,
+      enum: ["audio", "video"],
+      default: "audio",
+    },
+
+    status: {
+      type: String,
+      enum: ["ringing", "accepted", "rejected", "ended", "missed"],
+      default: "ringing",
+    },
+
+    startedAt: {
+      type: Date,
+      default: Date.now,
+    },
+
+    acceptedAt: Date,
+    endedAt: Date,
+    duration: {
+      type: Number,
+      default: 0,
+    },
+  },
+  { timestamps: true }
+);
+
+const CallSession =
+  mongoose.models.CallSession ||
+  mongoose.model("CallSession", CallSessionSchema);
+
+
+
+
+
+
+// =====================================================
+// RECRUITER-STUDENT CHAT API
+// =====================================================
+
+async function getChatConversation(conversationId, user) {
+  if (!mongoose.Types.ObjectId.isValid(conversationId)) {
+    return null;
+  }
+
+  const filter = { _id: conversationId };
+
+  if (user.role === "student") {
+    filter.studentId = user.id;
+  } else if (user.role === "recruiter") {
+    filter.recruiterId = user.id;
+  } else {
+    return null;
+  }
+
+  return RecruiterStudentConversation.findOne(filter);
+}
+
+
+// ================= CREATE CONVERSATION =================
+
+app.post(
+  "/api/recruiter-student-chat/create",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      let studentId;
+      let recruiterId;
+
+      if (req.user.role === "student") {
+        studentId = req.user.id;
+        recruiterId = req.body.recruiterId;
+      } else if (req.user.role === "recruiter") {
+        recruiterId = req.user.id;
+        studentId = req.body.studentId;
+      } else {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      if (
+        !mongoose.Types.ObjectId.isValid(studentId) ||
+        !mongoose.Types.ObjectId.isValid(recruiterId)
+      ) {
+        return res.status(400).json({
+          message: "Valid student and recruiter IDs are required.",
+        });
+      }
+
+      const [student, recruiter] = await Promise.all([
+        UserModel.findById(studentId),
+        Recruiter.findById(recruiterId),
+      ]);
+
+      if (!student || !recruiter) {
+        return res.status(404).json({
+          message: "Student or recruiter not found.",
+        });
+      }
+
+      const conversation =
+        await RecruiterStudentConversation.findOneAndUpdate(
+          { studentId, recruiterId },
+          {
+            $set: {
+              deletedByStudent: false,
+              deletedByRecruiter: false,
+            },
+            $setOnInsert: {
+              studentId,
+              recruiterId,
+              lastMessageAt: new Date(),
+            },
+          },
+          {
+            new: true,
+            upsert: true,
+            setDefaultsOnInsert: true,
+          }
+        );
+
+      const populated = await RecruiterStudentConversation
+        .findById(conversation._id)
+        .populate("studentId", "name email avatar")
+        .populate("recruiterId", "name email company");
+
+      return res.json({
+        success: true,
+        conversation: populated,
+      });
+    } catch (err) {
+      console.error("Create chat conversation:", err);
+
+      return res.status(500).json({
+        message: "Could not create conversation.",
+      });
+    }
+  }
+);
+
+
+// ================= GET CONVERSATIONS =================
+
+app.get(
+  "/api/recruiter-student-chat/conversations",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      let filter = {};
+
+      if (req.user.role === "student") {
+        filter = {
+          studentId: req.user.id,
+          deletedByStudent: false,
+        };
+      } else if (req.user.role === "recruiter") {
+        filter = {
+          recruiterId: req.user.id,
+          deletedByRecruiter: false,
+        };
+      } else {
+        return res.status(403).json({ message: "Access denied" });
+      }
+
+      const conversations = await RecruiterStudentConversation
+        .find(filter)
+        .populate("studentId", "name email avatar")
+        .populate("recruiterId", "name email company")
+        .sort({ lastMessageAt: -1 });
+
+      return res.json({
+        conversations,
+      });
+    } catch (err) {
+      console.error("Load conversations:", err);
+
+      return res.status(500).json({
+        message: "Could not load conversations.",
+      });
+    }
+  }
+);
+
+
+// ================= GET MESSAGES =================
+
+app.get(
+  "/api/recruiter-student-chat/:conversationId/messages",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const conversation = await getChatConversation(
+        req.params.conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          message: "Conversation not found or access denied.",
+        });
+      }
+
+      const messages = await RecruiterStudentMessage
+        .find({
+          conversationId: conversation._id,
+          deletedFor: { $ne: req.user.id },
+        })
+        .sort({ createdAt: 1 });
+
+      return res.json({ messages });
+    } catch (err) {
+      console.error("Load chat messages:", err);
+
+      return res.status(500).json({
+        message: "Could not load messages.",
+      });
+    }
+  }
+);
+
+
+// ================= SEND TEXT MESSAGE =================
+
+app.post(
+  "/api/recruiter-student-chat/:conversationId/message",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const text = String(req.body.text || "").trim();
+
+      if (!text) {
+        return res.status(400).json({
+          message: "Message cannot be empty.",
+        });
+      }
+
+      if (text.length > 5000) {
+        return res.status(400).json({
+          message: "Message cannot exceed 5000 characters.",
+        });
+      }
+
+      const conversation = await getChatConversation(
+        req.params.conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          message: "Conversation not found or access denied.",
+        });
+      }
+
+      const senderRole = req.user.role;
+
+      const message = await RecruiterStudentMessage.create({
+        conversationId: conversation._id,
+        senderId: req.user.id,
+        senderModel:
+          senderRole === "student" ? "User" : "Recruiter",
+        senderRole,
+        messageType: "text",
+        text,
+      });
+
+      conversation.lastMessage = text;
+      conversation.lastMessageAt = new Date();
+
+      await conversation.save();
+
+
+// ADD THE FIX HERE
+const chatMessage = message.toObject();
+
+const payload = {
+  conversationId: String(conversation._id),
+  message: chatMessage,
+  chatMessage,
+};
+
+
+
+      io.to(`conversation:${conversation._id}`).emit(
+        "recruiter_student_new_message",
+        payload
+      );
+
+      io.to(`conversation:${conversation._id}`).emit(
+        "recruiter_student_conversation_updated",
+        { conversationId: String(conversation._id) }
+      );
+
+      return res.status(201).json({
+        success: true,
+        chatMessage: message,
+      });
+    } catch (err) {
+      console.error("Send chat message:", err);
+
+      return res.status(500).json({
+        message: "Could not send message.",
+      });
+    }
+  }
+);
+
+
+
+// ======================================================
+// CHAT MEDIA UPLOAD CONFIGURATION
+// ======================================================
+
+const CHAT_MEDIA_PART_SIZE = 10 * 1024 * 1024; // 10 MB
+
+function getChatMediaLimit(mediaType) {
+  switch (mediaType) {
+    case "image":
+      return CHAT_IMAGE_MAX_BYTES;
+    case "video":
+      return CHAT_VIDEO_MAX_BYTES;
+    case "audio":
+      return CHAT_AUDIO_MAX_BYTES;
+    case "document":
+      return CHAT_DOCUMENT_MAX_BYTES;
+    default:
+      return 0;
+  }
+}
+
+function getChatMediaCategory(contentType) {
+  if (contentType.startsWith("image/")) return "image";
+  if (contentType.startsWith("video/")) return "video";
+  if (contentType.startsWith("audio/")) return "audio";
+  if (contentType === "application/pdf") return "document";
+  return "";
+}
+
+function getChatUserId(req) {
+  return String(req.user?.id || req.user?._id || "");
+}
+
+function validateChatMediaKey(key, userId) {
+  const prefix = `gronxtiy/chat-media/${userId}/`;
+
+  if (
+    typeof key !== "string" ||
+    !key.startsWith(prefix) ||
+    key.includes("..")
+  ) {
+    throw new Error("Invalid chat media key");
+  }
+}
+
+// ======================================================
+// START CHAT MEDIA UPLOAD
+// POST /api/recruiter-student-chat/:conversationId/media-upload/start
+// ======================================================
+
+app.post(
+  "/api/recruiter-student-chat/:conversationId/media-upload/start",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const { conversationId } = req.params;
+      const { fileName, contentType, fileSize, mediaType } = req.body;
+
+      const userId = getChatUserId(req);
+
+      const conversation = await getChatConversation(
+        conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          success: false,
+          message: "Conversation not found",
+        });
+      }
+
+      const mimeType = String(contentType || "")
+        .toLowerCase()
+        .split(";")[0]
+        .trim();
+
+      const detectedType = getChatMediaCategory(mimeType);
+      const requestedType = mediaType || detectedType;
+      const maxBytes = getChatMediaLimit(requestedType);
+
+      if (
+        !userId ||
+        !fileName ||
+        !mimeType ||
+        !ALLOWED_TYPES.includes(mimeType) ||
+        !detectedType ||
+        detectedType !== requestedType
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Unsupported chat file type",
+        });
+      }
+
+      const size = Number(fileSize);
+
+      if (
+        !Number.isFinite(size) ||
+        size <= 0 ||
+        size > maxBytes
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: `File exceeds the allowed ${requestedType} upload size`,
+        });
+      }
+
+      const key = createChatMediaKey(userId, mimeType);
+
+      const uploadId = await startChatMultipartUpload(
+        key,
+        mimeType
+      );
+
+      return res.json({
+        success: true,
+        key,
+        uploadId,
+        partSize: CHAT_MEDIA_PART_SIZE,
+      });
+    } catch (error) {
+      console.error("Chat media upload start error:", error);
+
+      return res.status(500).json({
+        success: false,
+        message: error.message || "Could not start media upload",
+      });
+    }
+  }
+);
+
+// ======================================================
+// CREATE SIGNED URL FOR EACH UPLOAD PART
+// POST /api/recruiter-student-chat/:conversationId/media-upload/part-url
+// ======================================================
+
+app.post(
+  "/api/recruiter-student-chat/:conversationId/media-upload/part-url",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const { conversationId } = req.params;
+      const { key, uploadId, partNumber } = req.body;
+
+      const userId = getChatUserId(req);
+
+      const conversation = await getChatConversation(
+        conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          success: false,
+          message: "Conversation not found",
+        });
+      }
+
+      validateChatMediaKey(key, userId);
+
+      if (!uploadId) {
+        return res.status(400).json({
+          success: false,
+          message: "Upload ID is required",
+        });
+      }
+
+      const number = Number(partNumber);
+
+      if (
+        !Number.isInteger(number) ||
+        number < 1 ||
+        number > 10000
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid part number",
+        });
+      }
+
+      const url = await createChatPartUrl(
+        key,
+        uploadId,
+        number
+      );
+
+      return res.json({
+        success: true,
+        url,
+      });
+    } catch (error) {
+      console.error("Chat media part URL error:", error);
+
+      return res.status(400).json({
+        success: false,
+        message: error.message || "Could not create upload URL",
+      });
+    }
+  }
+);
+
+// ======================================================
+// COMPLETE CHAT MEDIA UPLOAD AND CREATE MESSAGE
+// POST /api/recruiter-student-chat/:conversationId/media-upload/complete
+// ======================================================
+
+app.post(
+  "/api/recruiter-student-chat/:conversationId/media-upload/complete",
+  authMiddleware,
+  async (req, res) => {
+    let completedKey = "";
+
+    try {
+      const { conversationId } = req.params;
+
+      const {
+        key,
+        uploadId,
+        parts,
+        fileName,
+        contentType,
+        fileSize,
+        mediaType,
+      } = req.body;
+
+      const userId = getChatUserId(req);
+
+      const conversation = await getChatConversation(
+        conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          success: false,
+          message: "Conversation not found",
+        });
+      }
+
+      validateChatMediaKey(key, userId);
+
+      const mimeType = String(contentType || "")
+        .toLowerCase()
+        .split(";")[0]
+        .trim();
+
+      const detectedType = getChatMediaCategory(mimeType);
+      const requestedType = mediaType || detectedType;
+      const maxBytes = getChatMediaLimit(requestedType);
+
+      if (
+        !uploadId ||
+        !fileName ||
+        !ALLOWED_TYPES.includes(mimeType) ||
+        detectedType !== requestedType ||
+        !Array.isArray(parts) ||
+        !parts.length
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid media upload details",
+        });
+      }
+
+      const declaredSize = Number(fileSize);
+
+      if (
+        !Number.isFinite(declaredSize) ||
+        declaredSize <= 0 ||
+        declaredSize > maxBytes
+      ) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid file size",
+        });
+      }
+
+      const uploaded = await completeChatMultipartUpload(
+        key,
+        uploadId,
+        parts
+      );
+
+      completedKey = uploaded.key;
+
+      // Verify the actual uploaded object, not only the
+      // file size reported by the browser.
+      if (
+        uploaded.size <= 0 ||
+        uploaded.size > maxBytes ||
+        uploaded.contentType !== mimeType
+      ) {
+        await deleteChatObject(key);
+        completedKey = "";
+
+        return res.status(400).json({
+          success: false,
+          message: "Uploaded file failed validation",
+        });
+      }
+
+      const senderRole = req.user.role;
+
+      if (!["student", "recruiter"].includes(senderRole)) {
+        await deleteChatObject(key);
+        completedKey = "";
+
+        return res.status(403).json({
+          success: false,
+          message: "Invalid chat sender",
+        });
+      }
+
+      const senderModel =
+        senderRole === "recruiter" ? "Recruiter" : "User";
+
+      const safeFileName = String(fileName)
+        .replace(/[\\/:*?"<>|]/g, "_")
+        .slice(0, 200);
+
+      const mediaLabel = {
+        image: "📷 Photo",
+        video: "🎥 Video",
+        audio: "🎤 Audio",
+        document: "📄 Document",
+      }[requestedType];
+
+      const message = await RecruiterStudentMessage.create({
+        conversationId,
+        senderId: userId,
+        senderModel,
+        senderRole,
+        messageType: requestedType,
+        text: "",
+        image: requestedType === "image" ? uploaded.url : "",
+        video: requestedType === "video" ? uploaded.url : "",
+        audio: requestedType === "audio" ? uploaded.url : "",
+        document: requestedType === "document" ? uploaded.url : "",
+        mediaKey: uploaded.key,
+        mediaSize: uploaded.size,
+        mediaMimeType: uploaded.contentType,
+        fileName: safeFileName,
+        read: false,
+      });
+
+      const lastMessage =
+        requestedType === "document"
+          ? `${mediaLabel}: ${safeFileName}`
+          : mediaLabel;
+
+      conversation.lastMessage = lastMessage;
+      conversation.lastMessageAt = new Date();
+      await conversation.save();
+
+      const chatMessage = message.toObject
+        ? message.toObject()
+        : message;
+
+      const studentId = String(
+        conversation.studentId?._id || conversation.studentId
+      );
+
+      const recruiterId = String(
+        conversation.recruiterId?._id || conversation.recruiterId
+      );
+
+      // Notify both participants and the open conversation.
+      const payload = {
+        conversationId: String(conversation._id),
+        message: chatMessage,
+        chatMessage,
+      };
+
+      io.to(`conversation:${conversationId}`).emit(
+        "recruiter_student_new_message",
+        payload
+      );
+
+      io.to(`user:student:${studentId}`).emit(
+        "recruiter_student_new_message",
+        payload
+      );
+
+      io.to(`user:recruiter:${recruiterId}`).emit(
+        "recruiter_student_new_message",
+        payload
+      );
+
+      const updatePayload = {
+        conversationId: String(conversation._id),
+      };
+
+      io.to(`user:student:${studentId}`).emit(
+        "recruiter_student_conversation_updated",
+        updatePayload
+      );
+
+      io.to(`user:recruiter:${recruiterId}`).emit(
+        "recruiter_student_conversation_updated",
+        updatePayload
+      );
+
+      return res.status(201).json({
+        success: true,
+        message: "Media uploaded successfully",
+        chatMessage,
+        messageData: chatMessage,
+        newMessage: chatMessage,
+      });
+    } catch (error) {
+      console.error("Chat media upload complete error:", error);
+
+      // Avoid leaving an uploaded object behind if message
+      // creation fails after R2 upload completion.
+      if (completedKey) {
+        try {
+          await deleteChatObject(completedKey);
+        } catch (deleteError) {
+          console.error("Chat media cleanup error:", deleteError);
+        }
+      }
+
+      return res.status(500).json({
+        success: false,
+        message: error.message || "Could not complete media upload",
+      });
+    }
+  }
+);
+
+// ======================================================
+// ABORT CHAT MEDIA UPLOAD
+// POST /api/recruiter-student-chat/:conversationId/media-upload/abort
+// ======================================================
+
+app.post(
+  "/api/recruiter-student-chat/:conversationId/media-upload/abort",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const { conversationId } = req.params;
+      const { key, uploadId } = req.body;
+
+      const userId = getChatUserId(req);
+
+      const conversation = await getChatConversation(
+        conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          success: false,
+          message: "Conversation not found",
+        });
+      }
+
+      validateChatMediaKey(key, userId);
+
+      if (!uploadId) {
+        return res.status(400).json({
+          success: false,
+          message: "Upload ID is required",
+        });
+      }
+
+      await abortChatMultipartUpload(key, uploadId);
+
+      return res.json({
+        success: true,
+        message: "Upload cancelled",
+      });
+    } catch (error) {
+      console.error("Chat media upload abort error:", error);
+
+      return res.status(400).json({
+        success: false,
+        message: error.message || "Could not cancel upload",
+      });
+    }
+  }
+);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// ================= DELETE / HIDE CONVERSATION =================
+
+app.delete(
+  "/api/recruiter-student-chat/:conversationId",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const conversation = await getChatConversation(
+        req.params.conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          message: "Conversation not found.",
+        });
+      }
+
+      if (req.user.role === "student") {
+        conversation.deletedByStudent = true;
+      } else {
+        conversation.deletedByRecruiter = true;
+      }
+
+      await conversation.save();
+
+      return res.json({
+        success: true,
+        message: "Conversation hidden successfully.",
+      });
+    } catch (err) {
+      console.error("Delete conversation:", err);
+
+      return res.status(500).json({
+        message: "Could not delete conversation.",
+      });
+    }
+  }
+);
+
+
+// ================= CLEAR CHAT FOR BOTH =================
+
+app.delete(
+  "/api/recruiter-student-chat/:conversationId/clear",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const conversation = await getChatConversation(
+        req.params.conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          message: "Conversation not found.",
+        });
+      }
+
+      await RecruiterStudentMessage.deleteMany({
+        conversationId: conversation._id,
+      });
+
+      conversation.lastMessage = "";
+      conversation.lastMessageAt = new Date();
+
+      await conversation.save();
+
+      io.to(`conversation:${conversation._id}`).emit(
+        "recruiter_student_chat_cleared",
+        { conversationId: String(conversation._id) }
+      );
+
+      return res.json({
+        success: true,
+        message: "Chat cleared for both participants.",
+      });
+    } catch (err) {
+      console.error("Clear chat:", err);
+
+      return res.status(500).json({
+        message: "Could not clear chat.",
+      });
+    }
+  }
+);
+
+
+
+
+// =====================================================
+// INTERVIEW INVITATION API
+// =====================================================
+
+function formatInterviewInvitationMessage(schedule, studentName) {
+  const typeLabels = {
+    venue: "Venue Interview",
+    phone: "Phone Interview",
+    "walk-in": "Walk-in Interview",
+  };
+
+  let message =
+    `Hello ${studentName || "there"},\n\n` +
+    "Your interview has been scheduled.\n\n" +
+    `Interview Type: ${typeLabels[schedule.type]}\n`;
+
+  if (schedule.type === "phone") {
+    message +=
+      `Call Method: ${
+        schedule.callType === "company"
+          ? "Company Call"
+          : "Gronxtiy Call"
+      }\n`;
+  } else {
+    if (schedule.date) {
+      message += `Date: ${schedule.date}\n`;
+    }
+
+    if (schedule.timeMode === "range") {
+      if (schedule.startTime) {
+        message += `Start Time: ${schedule.startTime}\n`;
+      }
+
+      if (schedule.endTime) {
+        message += `End Time: ${schedule.endTime}\n`;
+      }
+    } else if (schedule.time) {
+      message += `Time: ${schedule.time}\n`;
+    }
+
+    if (schedule.type === "venue" && schedule.link) {
+      message += `Meeting Link: ${schedule.link}\n`;
+    }
+  }
+
+  if (schedule.notes) {
+    message += `\nAdditional Information:\n${schedule.notes}\n`;
+  }
+
+  message += "\nPlease contact us if you have any questions.";
+
+  return message;
+}
+
+
+app.post(
+  "/api/recruiter/application/:applicationId/interview-invitation",
+  authMiddleware,
+  recruiterOnly,
+  async (req, res) => {
+    try {
+      const applicationId = req.params.applicationId;
+
+      if (!mongoose.Types.ObjectId.isValid(applicationId)) {
+        return res.status(400).json({
+          message: "Invalid application ID.",
+        });
+      }
+
+      const recruiter = await Recruiter.findById(req.user.id);
+
+      if (!recruiter) {
+        return res.status(404).json({
+          message: "Recruiter not found.",
+        });
+      }
+
+      const application = await JobApplication.findOne({
+        _id: applicationId,
+        recruiterId: recruiter._id,
+      });
+
+      if (!application) {
+        return res.status(404).json({
+          message: "Application not found or access denied.",
+        });
+      }
+
+      const {
+        type,
+        date = "",
+        timeMode = "single",
+        time = "",
+        startTime = "",
+        endTime = "",
+        link = "",
+        notes = "",
+        callType = "gronxtiy",
+      } = req.body;
+
+      if (!["venue", "phone", "walk-in"].includes(type)) {
+        return res.status(400).json({
+          message: "Invalid interview type.",
+        });
+      }
+
+      if (!["single", "range"].includes(timeMode)) {
+        return res.status(400).json({
+          message: "Invalid time mode.",
+        });
+      }
+
+      if (
+        type === "phone" &&
+        !["gronxtiy", "company"].includes(callType)
+      ) {
+        return res.status(400).json({
+          message: "Invalid phone interview method.",
+        });
+      }
+
+      if (String(notes).length > 3000) {
+        return res.status(400).json({
+          message: "Interview notes are too long.",
+        });
+      }
+
+      const schedule = {
+        type,
+        date: String(date),
+        timeMode,
+        time: String(time),
+        startTime: String(startTime),
+        endTime: String(endTime),
+        link: String(link),
+        notes: String(notes),
+        callType: type === "phone" ? callType : "gronxtiy",
+      };
+
+      const invitation =
+        await InterviewInvitation.findOneAndUpdate(
+          { applicationId: application._id },
+          {
+            $set: {
+              ...schedule,
+              applicationId: application._id,
+              studentId: application.studentId,
+              recruiterId: recruiter._id,
+              jobId: application.jobId,
+              status: "scheduled",
+            },
+          },
+          {
+            new: true,
+            upsert: true,
+            runValidators: true,
+            setDefaultsOnInsert: true,
+          }
+        );
+
+      // Find or create the student-recruiter conversation.
+      const conversation =
+        await RecruiterStudentConversation.findOneAndUpdate(
+          {
+            studentId: application.studentId,
+            recruiterId: recruiter._id,
+          },
+          {
+            $set: {
+              deletedByStudent: false,
+              deletedByRecruiter: false,
+            },
+            $setOnInsert: {
+              studentId: application.studentId,
+              recruiterId: recruiter._id,
+              lastMessageAt: new Date(),
+            },
+          },
+          {
+            new: true,
+            upsert: true,
+            setDefaultsOnInsert: true,
+          }
+        );
+
+      const messageText = formatInterviewInvitationMessage(
+        schedule,
+        application.studentSnapshot?.name
+      );
+
+      const chatMessage = await RecruiterStudentMessage.create({
+        conversationId: conversation._id,
+        senderId: recruiter._id,
+        senderModel: "Recruiter",
+        senderRole: "recruiter",
+        messageType: "text",
+        text: messageText,
+      });
+
+      conversation.lastMessage = messageText;
+      conversation.lastMessageAt = new Date();
+
+      await conversation.save();
+
+      const payload = {
+        conversationId: String(conversation._id),
+        chatMessage,
+      };
+
+      // Update an open student chat immediately.
+      io.to(`conversation:${conversation._id}`).emit(
+        "recruiter_student_new_message",
+        payload
+      );
+
+      // Also notify the student's personal socket room.
+      io.to(`user:student:${application.studentId}`).emit(
+        "recruiter_student_new_message",
+        payload
+      );
+
+      io.to(`user:student:${application.studentId}`).emit(
+        "recruiter_student_conversation_updated",
+        {
+          conversationId: String(conversation._id),
+        }
+      );
+
+
+      // Refresh the recruiter's Messages list as well.
+io.to(`user:recruiter:${recruiter._id}`).emit(
+  "recruiter_student_conversation_updated",
+  {
+    conversationId: String(conversation._id),
+  }
+);
+
+
+
+      return res.status(201).json({
+        success: true,
+        message: "Interview invitation saved and sent to the student.",
+        invitation,
+        chatMessage,
+        conversationId: conversation._id,
+      });
+    } catch (err) {
+      console.error("Save interview invitation:", err);
+
+      return res.status(500).json({
+        message: "Could not save interview invitation.",
+      });
+    }
+  }
+);
+
+
+// ================= GET INTERVIEW INVITATION =================
+
+app.get(
+  "/api/recruiter/application/:applicationId/interview-invitation",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      if (!mongoose.Types.ObjectId.isValid(req.params.applicationId)) {
+        return res.status(400).json({
+          message: "Invalid application ID.",
+        });
+      }
+
+      const application = await JobApplication.findById(
+        req.params.applicationId
+      );
+
+      if (!application) {
+        return res.status(404).json({
+          message: "Application not found.",
+        });
+      }
+
+      const isRecruiter =
+        req.user.role === "recruiter" &&
+        String(application.recruiterId) === String(req.user.id);
+
+      const isStudent =
+        req.user.role === "student" &&
+        String(application.studentId) === String(req.user.id);
+
+      if (!isRecruiter && !isStudent) {
+        return res.status(403).json({
+          message: "Access denied.",
+        });
+      }
+
+      const invitation = await InterviewInvitation.findOne({
+        applicationId: application._id,
+      });
+
+      return res.json({
+        invitation: invitation || null,
+      });
+    } catch (err) {
+      console.error("Get interview invitation:", err);
+
+      return res.status(500).json({
+        message: "Could not load interview invitation.",
+      });
+    }
+  }
+);
+
+
+
+
+// =====================================================
+// AUTHENTICATE SOCKET CONNECTIONS
+// =====================================================
+
+io.use((socket, next) => {
+  try {
+    const token =
+      socket.handshake.auth?.token ||
+      socket.handshake.headers?.authorization?.replace(
+        /^Bearer /i,
+        ""
+      );
+
+    if (!token) {
+      return next(new Error("Authentication required"));
+    }
+
+    const decoded = jwt.verify(
+      token,
+      process.env.JWT_SECRET || "secret123"
+    );
+
+    if (
+      !decoded.id ||
+      !["student", "recruiter"].includes(decoded.role)
+    ) {
+      return next(new Error("Invalid user"));
+    }
+
+    socket.data.user = {
+      id: String(decoded.id),
+      role: decoded.role,
+    };
+
+    next();
+  } catch (err) {
+    next(new Error("Invalid or expired token"));
+  }
+});
+
+
+// =====================================================
+// PRIVATE CHAT ROOMS + WEBRTC SIGNALING
+// =====================================================
+
+io.on("connection", (socket) => {
+  const user = socket.data.user;
+
+  if (!user) return;
+
+  // Automatically join the authenticated user's room.
+  socket.join(`user:${user.role}:${user.id}`);
+
+  // Join a conversation only if the user is a participant.
+  socket.on(
+    "join_recruiter_student_conversation",
+    async (payload) => {
+      try {
+        const conversation = await getChatConversation(
+          payload?.conversationId,
+          user
+        );
+
+        if (!conversation) {
+          socket.emit("recruiter_student_conversation_error", {
+            message: "Conversation not found or access denied.",
+          });
+          return;
+        }
+
+        socket.join(`conversation:${conversation._id}`);
+
+        socket.emit("recruiter_student_room_joined", {
+          success: true,
+          conversationId: String(conversation._id),
+        });
+      } catch (err) {
+        socket.emit("recruiter_student_conversation_error", {
+          message: "Could not join conversation.",
+        });
+      }
+    }
+  );
+
+  // Join the general authenticated chat room.
+  socket.on("join_recruiter_student_room", () => {
+    socket.join(`user:${user.role}:${user.id}`);
+  });
+
+  // Relay WebRTC signaling only between call participants.
+  const relayCallSignal = async (eventName, payload) => {
+    try {
+      const callId = payload?.callId;
+
+      if (!mongoose.Types.ObjectId.isValid(callId)) return;
+
+      const call = await CallSession.findById(callId);
+
+      if (!call) return;
+
+      const caller =
+        String(call.callerId) === user.id &&
+        call.callerRole === user.role;
+
+      const receiver =
+        String(call.receiverId) === user.id &&
+        call.receiverRole === user.role;
+
+      if (!caller && !receiver) return;
+
+      const otherId = caller
+        ? call.receiverId
+        : call.callerId;
+
+      const otherRole = caller
+        ? call.receiverRole
+        : call.callerRole;
+
+      if (call.status !== "accepted") return;
+
+      io.to(`user:${otherRole}:${otherId}`).emit(
+        eventName,
+        {
+          callId: String(call._id),
+          from: user.id,
+          data: payload.data,
+        }
+      );
+    } catch (err) {
+      console.error("Call signaling error:", err);
+    }
+  };
+
+  socket.on("recruiter_student_call_offer", (payload) => {
+    relayCallSignal("recruiter_student_call_offer", payload);
+  });
+
+  socket.on("recruiter_student_call_answer", (payload) => {
+    relayCallSignal("recruiter_student_call_answer", payload);
+  });
+
+  socket.on("recruiter_student_ice_candidate", (payload) => {
+    relayCallSignal("recruiter_student_ice_candidate", payload);
+  });
+});
+
+
+// =====================================================
+// CALL SESSION HELPERS
+// =====================================================
+
+async function getCallForUser(callId, user) {
+  if (!mongoose.Types.ObjectId.isValid(callId)) {
+    return null;
+  }
+
+  const call = await CallSession.findById(callId);
+
+  if (!call) return null;
+
+  const isCaller =
+    String(call.callerId) === user.id &&
+    call.callerRole === user.role;
+
+  const isReceiver =
+    String(call.receiverId) === user.id &&
+    call.receiverRole === user.role;
+
+  return isCaller || isReceiver ? call : null;
+}
+
+
+// ================= START CALL =================
+
+app.post(
+  "/api/recruiter-student-chat/:conversationId/call",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const conversation = await getChatConversation(
+        req.params.conversationId,
+        req.user
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          message: "Conversation not found.",
+        });
+      }
+
+      const callType = req.body.callType || "audio";
+
+      if (!["audio", "video"].includes(callType)) {
+        return res.status(400).json({
+          message: "Invalid call type.",
+        });
+      }
+
+      const existingCall = await CallSession.findOne({
+        conversationId: conversation._id,
+        status: { $in: ["ringing", "accepted"] },
+      });
+
+      if (existingCall) {
+        return res.status(409).json({
+          message: "There is already an active call.",
+        });
+      }
+
+      const isRecruiter = req.user.role === "recruiter";
+
+      const call = await CallSession.create({
+        conversationId: conversation._id,
+        callerId: req.user.id,
+        callerRole: req.user.role,
+        receiverId: isRecruiter
+          ? conversation.studentId
+          : conversation.recruiterId,
+        receiverRole: isRecruiter ? "student" : "recruiter",
+        callType,
+        status: "ringing",
+      });
+
+      const caller = isRecruiter
+        ? await Recruiter.findById(req.user.id).select("name company")
+        : await UserModel.findById(req.user.id).select("name");
+
+      io.to(
+        `user:${call.receiverRole}:${call.receiverId}`
+      ).emit("recruiter_student_incoming_call", {
+        call,
+        caller: caller?.toObject() || {},
+        conversationId: String(conversation._id),
+      });
+
+
+
+
+
+
+// ==========================================
+// 30-SECOND RECRUITER CALL TIMEOUT
+// ==========================================
+
+setTimeout(async () => {
+  try {
+    // Only mark the call missed if it is STILL ringing.
+    // This also prevents a race with accepting or ending.
+    const missedCall = await CallSession.findOneAndUpdate(
+      {
+        _id: call._id,
+        status: "ringing",
+      },
+      {
+        $set: {
+          status: "missed",
+          endedAt: new Date(),
+        },
+      },
+      { new: true }
+    );
+
+    // Already accepted, rejected, ended, or otherwise changed.
+    if (!missedCall) return;
+
+    // Create a missed-call chat message only when
+    // a recruiter called a student.
+    if (
+      missedCall.callerRole === "recruiter" &&
+      missedCall.receiverRole === "student"
+    ) {
+      const companyName = String(
+        caller?.company || caller?.name || "the company"
+      ).trim();
+
+      const missedText =
+        `You missed a call from ${companyName}.`;
+
+      const missedMessage =
+        await RecruiterStudentMessage.create({
+          conversationId: conversation._id,
+          senderId: missedCall.callerId,
+          senderModel: "Recruiter",
+          senderRole: "recruiter",
+          messageType: "call",
+          text: missedText,
+        });
+
+      conversation.lastMessage = missedText;
+      conversation.lastMessageAt = new Date();
+
+      await conversation.save();
+
+      const chatMessage = missedMessage.toObject();
+
+      const payload = {
+        conversationId: String(conversation._id),
+        message: chatMessage,
+        chatMessage,
+      };
+
+      // Notify the conversation room.
+      io.to(`conversation:${conversation._id}`).emit(
+        "recruiter_student_new_message",
+        payload
+      );
+
+      // Update the student's conversation list.
+      io.to(
+        `user:student:${missedCall.receiverId}`
+      ).emit(
+        "recruiter_student_conversation_updated",
+        {
+          conversationId: String(conversation._id),
+        }
+      );
+
+      // Update the recruiter's conversation list too.
+      io.to(
+        `user:recruiter:${missedCall.callerId}`
+      ).emit(
+        "recruiter_student_conversation_updated",
+        {
+          conversationId: String(conversation._id),
+        }
+      );
+    }
+
+    // Inform both participants that the call was missed.
+    io.to(
+      `user:${missedCall.callerRole}:${missedCall.callerId}`
+    ).emit("recruiter_student_call_missed", {
+      callId: String(missedCall._id),
+    });
+
+    io.to(
+      `user:${missedCall.receiverRole}:${missedCall.receiverId}`
+    ).emit("recruiter_student_call_missed", {
+      callId: String(missedCall._id),
+    });
+
+    console.log(
+      "Recruiter-student call marked missed:",
+      String(missedCall._id)
+    );
+
+  } catch (err) {
+    console.error("Missed call timeout error:", err);
+  }
+}, 30 * 1000);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+      return res.status(201).json({
+        success: true,
+        call,
+      });
+    } catch (err) {
+      console.error("Start call:", err);
+
+      return res.status(500).json({
+        message: "Could not start call.",
+      });
+    }
+  }
+);
+
+
+// ================= ACCEPT CALL =================
+
+app.post(
+  "/api/recruiter-student-chat/call/:callId/accept",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const call = await getCallForUser(
+        req.params.callId,
+        req.user
+      );
+
+      if (!call || String(call.receiverId) !== String(req.user.id) ||
+          call.receiverRole !== req.user.role) {
+        return res.status(403).json({
+          message: "You cannot accept this call.",
+        });
+      }
+
+      if (call.status !== "ringing") {
+        return res.status(400).json({
+          message: "This call is no longer ringing.",
+        });
+      }
+
+      call.status = "accepted";
+      call.acceptedAt = new Date();
+
+      await call.save();
+
+      const callerRoom =
+        `user:${call.callerRole}:${call.callerId}`;
+
+      io.to(callerRoom).emit("recruiter_student_call_accepted", {
+        callId: String(call._id),
+      });
+
+      return res.json({
+        success: true,
+        call,
+      });
+    } catch (err) {
+      console.error("Accept call:", err);
+
+      return res.status(500).json({
+        message: "Could not accept call.",
+      });
+    }
+  }
+);
+
+
+// ================= REJECT CALL =================
+
+app.post(
+  "/api/recruiter-student-chat/call/:callId/reject",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const call = await getCallForUser(
+        req.params.callId,
+        req.user
+      );
+
+      if (!call || String(call.receiverId) !== String(req.user.id) ||
+          call.receiverRole !== req.user.role) {
+        return res.status(403).json({
+          message: "You cannot reject this call.",
+        });
+      }
+
+      if (call.status !== "ringing") {
+        return res.status(400).json({
+          message: "This call is no longer ringing.",
+        });
+      }
+
+      call.status = "rejected";
+      call.endedAt = new Date();
+
+      await call.save();
+
+      io.to(`user:${call.callerRole}:${call.callerId}`).emit(
+        "recruiter_student_call_rejected",
+        { callId: String(call._id) }
+      );
+
+      return res.json({
+        success: true,
+        call,
+      });
+    } catch (err) {
+      console.error("Reject call:", err);
+
+      return res.status(500).json({
+        message: "Could not reject call.",
+      });
+    }
+  }
+);
+
+
+// ================= END CALL =================
+
+app.post(
+  "/api/recruiter-student-chat/call/:callId/end",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const call = await getCallForUser(
+        req.params.callId,
+        req.user
+      );
+
+      if (!call) {
+        return res.status(404).json({
+          message: "Call not found or access denied.",
+        });
+      }
+
+      if (!["ringing", "accepted"].includes(call.status)) {
+        return res.json({
+          success: true,
+          call,
+        });
+      }
+
+      const endedAt = new Date();
+
+      call.status = "ended";
+      call.endedAt = endedAt;
+
+      if (call.acceptedAt) {
+        call.duration = Math.max(
+          0,
+          Math.floor(
+            (endedAt.getTime() - call.acceptedAt.getTime()) / 1000
+          )
+        );
+      }
+
+      await call.save();
+
+      const otherId =
+        String(call.callerId) === String(req.user.id)
+          ? call.receiverId
+          : call.callerId;
+
+      const otherRole =
+        String(call.callerId) === String(req.user.id)
+          ? call.receiverRole
+          : call.callerRole;
+
+      io.to(`user:${otherRole}:${otherId}`).emit(
+        "recruiter_student_call_ended",
+        {
+          callId: String(call._id),
+          duration: call.duration,
+        }
+      );
+
+      return res.json({
+        success: true,
+        call,
+      });
+    } catch (err) {
+      console.error("End call:", err);
+
+      return res.status(500).json({
+        message: "Could not end call.",
+      });
+    }
+  }
+);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // ================= RECOMMENDER MOUNT =================
 // Registers /api/recommender/* routes and kicks off initial indexing
@@ -1781,11 +4433,33 @@ app.get("/api/recruiter/job/:jobId/applications", authMiddleware, async (req, re
       return res.status(404).json({ message: "Job not found or access denied" });
     }
 
-    const applications = await JobApplication.find({ jobId: job._id })
-      .populate("studentId", "name email")
-      .sort({ createdAt: -1 });
+    
+const applications = await JobApplication.find({ jobId: job._id })
+  .populate("studentId", "name email phone phoneNumber")
+  .sort({ createdAt: -1 });
 
-    return res.json(applications);
+const formattedApplications = applications.map((application) => {
+  const app = application.toObject();
+  const student = app.studentId || {};
+  const snapshot = app.studentSnapshot || {};
+
+  return {
+    ...app,
+    studentSnapshot: {
+      ...snapshot,
+      phone:
+        snapshot.phone ||
+        student.phone ||
+        student.phoneNumber ||
+        "",
+    },
+  };
+});
+
+return res.json(formattedApplications);
+
+
+
   } catch (err) {
     console.error("Fetch applications error:", err);
     return res.status(500).json({ message: err.message || "Server error" });
@@ -1837,6 +4511,56 @@ app.put(
 
       application.status = status;
       await application.save();
+
+
+
+      // Create a Messages conversation when the candidate is selected.
+if (status === "selected") {
+  try {
+    const conversation =
+      await RecruiterStudentConversation.findOneAndUpdate(
+        {
+          studentId: application.studentId,
+          recruiterId: recruiter._id,
+        },
+        {
+          $set: {
+            deletedByStudent: false,
+            deletedByRecruiter: false,
+          },
+          $setOnInsert: {
+            studentId: application.studentId,
+            recruiterId: recruiter._id,
+            lastMessageAt: new Date(),
+            lastMessage: "",
+          },
+        },
+        {
+          new: true,
+          upsert: true,
+          setDefaultsOnInsert: true,
+        }
+      );
+
+    // Refresh the recruiter's Messages list.
+    io.to(`user:recruiter:${recruiter._id}`).emit(
+      "recruiter_student_conversation_updated",
+      {
+        conversationId: String(conversation._id),
+      }
+    );
+
+    // Notify the student too.
+    io.to(`user:student:${application.studentId}`).emit(
+      "recruiter_student_conversation_updated",
+      {
+        conversationId: String(conversation._id),
+      }
+    );
+  } catch (chatError) {
+    console.error("Create selected candidate conversation:", chatError);
+  }
+}
 
 
 
@@ -2979,6 +5703,17 @@ const FriendRequest = mongoose.model("FriendRequest", FriendRequestSchema);
 
 
 
+const getProfileMediaUrl = (value) => {
+  if (!value) return "";
+
+  // Return the value if it is already a URL.
+  if (/^https?:\/\//i.test(value)) {
+    return value;
+  }
+
+  // Convert R2 object key into public URL.
+  return createPublicUrl(value);
+};
 
 
 
@@ -2987,9 +5722,7 @@ const FriendRequest = mongoose.model("FriendRequest", FriendRequestSchema);
 
 
 
-
-
-const buildProfileResponse = (user) => {
+const buildProfileResponse = (user, postsContent = [], reelsContent = []) => {
   return {
     _id: user._id,
     name: user.name || "",
@@ -3004,78 +5737,96 @@ const buildProfileResponse = (user) => {
     connections: Array.isArray(user.connections) ? user.connections.length : 0,
     followers: Array.isArray(user.followers) ? user.followers.length : 0,
     recruiterViews: Array.isArray(user.recruiterProfileViews)
-  ? user.recruiterProfileViews.length
-  : 0,
+      ? user.recruiterProfileViews.length
+      : 0,
     about: user.about || "",
     careerGoal: user.careerGoal || "",
-    avatar: user.avatar || "",
-    coverImage: user.coverImage || "",
-    introVideoUrl: user.introVideoUrl || "",
-    introVideoDuration: user.introVideoDuration || "",
+    avatar: getProfileMediaUrl(user.avatar),
+    coverImage: getProfileMediaUrl(user.coverImage),
+    introVideoUrl: getProfileMediaUrl(user.introVideoUrl),
     introVideoViews: user.introVideoViews || 0,
     skills: Array.isArray(user.skills) ? user.skills : [],
     topSkill: user.topSkill || "",
     bestArea: user.bestArea || "",
     experience: Array.isArray(user.experience) ? user.experience : [],
     projects: Array.isArray(user.projects) ? user.projects : [],
-
     education: Array.isArray(user.education) ? user.education : [],
-    reelsContent: Array.isArray(user.reelsContent) ? user.reelsContent : [],
-    postsContent: Array.isArray(user.postsContent) ? user.postsContent : [],
+
+    // Actual published content from Post collection
+    reelsContent,
+    postsContent,
+
+    // Achievements remain in User collection
     achievements: Array.isArray(user.achievements) ? user.achievements : [],
   };
 };
 
-app.get("/api/student/profile/me", authMiddleware, studentOnly, async (req, res) => {
-  try {
-    const user = await UserModel.findById(req.user.id).select(
-      "-password -otp -resetToken -resetTokenExpiry"
-    );
+app.get(
+  "/api/student/profile/me",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const user = await UserModel.findById(req.user.id).select(
+        "-password -otp -resetToken -resetTokenExpiry"
+      );
 
-    if (!user) {
-      return res.status(404).json({ message: "Student not found" });
+      if (!user) {
+        return res.status(404).json({
+          message: "Student not found",
+        });
+      }
+
+      const publishedContent = await Post.find({
+        userId: user._id,
+        postCategory: { $in: ["post", "reel"] },
+      }).sort({ createdAt: -1 });
+
+      const postsContent = [];
+      const reelsContent = [];
+
+      publishedContent.forEach((post) => {
+        const item = post.toObject();
+
+        const formattedItem = {
+          ...item,
+          id: String(item._id),
+          title: item.content || "",
+          content: item.content || "",
+          imageUrl: getMediaPublicUrl(item.imageUrl),
+          videoUrl: getMediaPublicUrl(item.videoUrl),
+          thumbnail: getMediaPublicUrl(item.thumbnail),
+          profileImage: getMediaPublicUrl(item.profileImage),
+          type: item.postCategory === "reel" ? "reel" : "post",
+        };
+
+        if (item.postCategory === "reel") {
+          reelsContent.push(formattedItem);
+        } else {
+          postsContent.push(formattedItem);
+        }
+      });
+
+      return res.json({
+        profile: buildProfileResponse(
+          user,
+          postsContent,
+          reelsContent
+        ),
+      });
+    } catch (err) {
+      console.error("Get my profile error:", err);
+
+      return res.status(500).json({
+        message: err.message || "Server error",
+      });
     }
-
-    res.json({
-      profile: {
-        _id: user._id,
-        name: user.name || "",
-        headline: user.headline || "",
-        location: user.location || "",
-        openTo: user.openTo || "Open to Work",
-        profileType: user.profileType || "Student",
-        mainSkills: user.mainSkills || [],
-        noticePeriod: user.noticePeriod || "Immediate",
-preferredLocations: user.preferredLocations || [],
-        connections: user.connections?.length || 0,
-        followers: user.followers?.length || 0,
-
-            recruiterViews: user.recruiterProfileViews?.length || 0, // add this
-
-        about: user.about || "",
-        careerGoal: user.careerGoal || "",
-        avatar: user.avatar || "",
-        coverImage: user.coverImage || "",
-        introVideoUrl: user.introVideoUrl || "",
-        introVideoDuration: user.introVideoDuration || "",
-        introVideoViews: user.introVideoViews || 0,
-        skills: user.skills || [],
-        topSkill: user.topSkill || "",
-        bestArea: user.bestArea || "",
-        experience: user.experience || [],
-        projects: user.projects || [],
-
-        education: user.education || [],
-        reelsContent: user.reelsContent || [],
-        postsContent: user.postsContent || [],
-        achievements: user.achievements || [],
-      },
-    });
-  } catch (err) {
-    console.error("Get my profile error:", err);
-    res.status(500).json({ message: err.message || "Server error" });
   }
-});
+);
+
+
+
+
 
 app.put("/api/student/profile/me", authMiddleware, studentOnly, async (req, res) => {
   try {
@@ -3097,8 +5848,6 @@ app.put("/api/student/profile/me", authMiddleware, studentOnly, async (req, res)
       experience,
       projects,
       education,
-      reelsContent,
-      postsContent,
       achievements,
     } = req.body;
 
@@ -3127,25 +5876,58 @@ app.put("/api/student/profile/me", authMiddleware, studentOnly, async (req, res)
     user.experience = Array.isArray(experience) ? experience : [];
     user.projects = Array.isArray(projects) ? projects : [];
     user.education = Array.isArray(education) ? education : [];
-    user.reelsContent = Array.isArray(reelsContent) ? reelsContent : [];
-    user.postsContent = Array.isArray(postsContent) ? postsContent : [];
-    user.achievements = Array.isArray(achievements) ? achievements : [];
+
+    // Achievements remain stored in the User document.
+    user.achievements = Array.isArray(achievements)
+      ? achievements
+      : [];
 
     await user.save();
 
     recommender.onUserUpsert(user);
 
+    // Get actual published posts and reels from the Post collection.
+    const publishedContent = await Post.find({
+      userId: user._id,
+      postCategory: { $in: ["post", "reel"] },
+    }).sort({ createdAt: -1 });
+
+    const postsContent = [];
+    const reelsContent = [];
+
+    publishedContent.forEach((post) => {
+      const item = post.toObject();
+
+      const formattedItem = {
+        ...item,
+        id: String(item._id),
+        title: item.content || "",
+        content: item.content || "",
+        imageUrl: getMediaPublicUrl(item.imageUrl),
+        videoUrl: getMediaPublicUrl(item.videoUrl),
+        thumbnail: getMediaPublicUrl(item.thumbnail),
+        profileImage: getMediaPublicUrl(item.profileImage),
+        type: item.postCategory === "reel" ? "reel" : "post",
+      };
+
+      if (item.postCategory === "reel") {
+        reelsContent.push(formattedItem);
+      } else {
+        postsContent.push(formattedItem);
+      }
+    });
+
     return res.json({
       message: "Profile updated successfully",
-      profile: buildProfileResponse(user),
+      profile: buildProfileResponse(user, postsContent, reelsContent),
     });
   } catch (err) {
     console.error("Update profile/me error:", err);
-    return res.status(500).json({ message: err.message || "Server error" });
+    return res.status(500).json({
+      message: err.message || "Server error",
+    });
   }
 });
-
-
 
 
 
@@ -3254,7 +6036,19 @@ app.post(
 
 
 // GET STUDENT PROFILE BY ID (for recruiter view)
-app.get("/api/student/profile/:id", authMiddleware,  async (req, res) => {
+
+
+
+
+// GET STUDENT PROFILE BY ID
+
+
+
+
+
+
+
+/*app.get("/api/student/profile/:id", authMiddleware, async (req, res) => {
   try {
     const user = await UserModel.findById(req.params.id).select(
       "-password -otp -resetToken -resetTokenExpiry"
@@ -3278,17 +6072,19 @@ app.get("/api/student/profile/:id", authMiddleware,  async (req, res) => {
         preferredLocations: user.preferredLocations || [],
         connections: user.connections?.length || 0,
         followers: user.followers?.length || 0,
-
-        // ⭐ IMPORTANT LINE
         recruiterViews: user.recruiterProfileViews?.length || 0,
 
         about: user.about || "",
         careerGoal: user.careerGoal || "",
-        avatar: user.avatar || "",
-        coverImage: user.coverImage || "",
-        introVideoUrl: user.introVideoUrl || "",
+
+        // Convert R2 keys into public URLs
+        avatar: getMediaPublicUrl(user.avatar),
+        coverImage: getMediaPublicUrl(user.coverImage),
+        introVideoUrl: getMediaPublicUrl(user.introVideoUrl),
+
         introVideoDuration: user.introVideoDuration || "",
         introVideoViews: user.introVideoViews || 0,
+
         skills: user.skills || [],
         topSkill: user.topSkill || "",
         bestArea: user.bestArea || "",
@@ -3302,9 +6098,162 @@ app.get("/api/student/profile/:id", authMiddleware,  async (req, res) => {
     });
   } catch (err) {
     console.error("Get student profile error:", err);
-    res.status(500).json({ message: err.message || "Server error" });
+    res.status(500).json({
+      message: err.message || "Server error",
+    });
   }
-});
+});*/
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+// GET STUDENT PROFILE BY ID
+app.get(
+  "/api/student/profile/:id",
+  authMiddleware,
+  async (req, res) => {
+    try {
+      const user = await UserModel.findById(req.params.id).select(
+        "-password -otp -resetToken -resetTokenExpiry"
+      );
+
+      if (!user) {
+        return res.status(404).json({
+          message: "Student not found",
+        });
+      }
+
+      // Fetch actual published posts and reels
+      const publishedContent = await Post.find({
+        userId: user._id,
+        $or: [
+          { postCategory: "post" },
+          { postCategory: "reel" },
+        ],
+      }).sort({ createdAt: -1 });
+
+      const postsContent = [];
+      const reelsContent = [];
+
+      publishedContent.forEach((post) => {
+        const item = post.toObject();
+
+        const formattedItem = {
+          ...item,
+          id: String(item._id),
+          title: item.content || "",
+          content: item.content || "",
+          imageUrl: getMediaPublicUrl(item.imageUrl),
+          videoUrl: getMediaPublicUrl(item.videoUrl),
+          thumbnail: getMediaPublicUrl(item.thumbnail),
+          profileImage: getMediaPublicUrl(item.profileImage),
+          type: item.postCategory === "reel" ? "reel" : "post",
+        };
+
+        if (item.postCategory === "reel") {
+          reelsContent.push(formattedItem);
+        } else {
+          postsContent.push(formattedItem);
+        }
+      });
+
+      return res.json({
+        profile: {
+          _id: user._id,
+          name: user.name || "",
+          headline: user.headline || "",
+          location: user.location || "",
+          openTo: user.openTo || "Open to Work",
+          profileType: user.profileType || "Student",
+          mainSkills: user.mainSkills || [],
+          noticePeriod: user.noticePeriod || "Immediate",
+          yearsOfExperience: user.yearsOfExperience || "",
+          preferredLocations: user.preferredLocations || [],
+          connections: user.connections?.length || 0,
+          followers: user.followers?.length || 0,
+          recruiterViews: user.recruiterProfileViews?.length || 0,
+
+          about: user.about || "",
+          careerGoal: user.careerGoal || "",
+
+          avatar: getMediaPublicUrl(user.avatar),
+          coverImage: getMediaPublicUrl(user.coverImage),
+          introVideoUrl: getMediaPublicUrl(user.introVideoUrl),
+
+          introVideoDuration: user.introVideoDuration || "",
+          introVideoViews: user.introVideoViews || 0,
+
+          skills: user.skills || [],
+          topSkill: user.topSkill || "",
+          bestArea: user.bestArea || "",
+          experience: user.experience || [],
+          projects: user.projects || [],
+          education: user.education || [],
+
+          // Actual published content
+          reelsContent,
+          postsContent,
+
+          // Keep existing achievements
+          achievements: user.achievements || [],
+        },
+      });
+    } catch (err) {
+      console.error("Get student profile error:", err);
+
+      return res.status(500).json({
+        message: err.message || "Server error",
+      });
+    }
+  }
+);
 
 
 
@@ -3343,13 +6292,17 @@ app.post("/api/student/apply/:jobId", authMiddleware, studentOnly, async (req, r
       studentSnapshot: {
         name: student.name || "",
         email: student.email || "",
+        phone:
+      student.phone ||
+      student.phoneNumber ||
+      "",
         headline: student.headline || "",
         location: student.location || "",
         about: student.about || "",
         careerGoal: student.careerGoal || "",
-        avatar: student.avatar || "",
-        coverImage: student.coverImage || "",
-        introVideoUrl: student.introVideoUrl || "",
+        avatar: getMediaPublicUrl(student.avatar),
+coverImage: getMediaPublicUrl(student.coverImage),
+introVideoUrl: getMediaPublicUrl(student.introVideoUrl),
         introVideoDuration: student.introVideoDuration || "",
         introVideoViews: student.introVideoViews || 0,
         mainSkills: Array.isArray(student.mainSkills) ? student.mainSkills : [],
@@ -3985,6 +6938,77 @@ function formatPostCount(n) {
   return `${n} post${n === 1 ? "" : "s"}`;
 }
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 const PostSchema = new mongoose.Schema(
   {
     userId: {
@@ -4057,6 +7081,36 @@ postCategory: {
       type: Date,
       default: null,
     },
+    
+    // Cloudflare R2 media keys
+    r2MediaKey: {
+      type: String,
+      default: "",
+    },
+
+    r2ThumbnailKey: {
+      type: String,
+      default: "",
+    },
+
+    r2CoverKey: {
+      type: String,
+      default: "",
+    },
+
+    // True when a reel should also appear in the Posts feed
+    sharedToFeed: {
+      type: Boolean,
+      default: false,
+    },
+
+    // Prevent duplicate publishing if the worker retries a job
+    mediaJobId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "MediaJob",
+      default: null,
+    },
+
 
     likes: [
       {
@@ -4134,6 +7188,9 @@ if (mongoose.connection.readyState === 1) {
   });
 }
 
+
+
+
 // ================= STUDENT POSTS =================
 
 app.post(
@@ -4168,8 +7225,15 @@ app.post(
       let cloudinaryResourceType = "";
 
 if (req.file) {
+
+   return res.status(400).json({
+    message:
+      "Media uploads must use the new R2 upload flow. Please refresh the app and try again.",
+  });
   const isVideo = req.file.mimetype.startsWith("video/");
   const isImage = req.file.mimetype.startsWith("image/");
+
+  
 
   if (!isVideo && !isImage) {
     return res.status(400).json({
@@ -4350,86 +7414,230 @@ const posts = await Post.find(filter).sort({ createdAt: -1 });
 });*/ 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 // ================= GET FEED POSTS =================
-app.get("/api/student/posts", authMiddleware, studentOnly, async (req, res) => {
-  try {
-    const feed = req.query.feed || "For You";
+app.get(
+  "/api/student/posts",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const feed = req.query.feed || "For You";
 
-    const user = await UserModel.findById(req.user.id).select(
-      "savedPosts following connections"
-    );
+      const user = await UserModel.findById(req.user.id).select(
+        "savedPosts following connections"
+      );
 
-    if (!user) {
-      return res.status(404).json({ message: "User not found" });
+      if (!user) {
+        return res.status(404).json({ message: "User not found" });
+      }
+
+      const savedIds = (user.savedPosts || []).map((id) =>
+        id.toString()
+      );
+
+      const networkUsers = [
+        ...(user.following || []).map((id) => id.toString()),
+        ...(user.connections || []).map((id) => id.toString()),
+        req.user.id.toString(),
+      ];
+
+      let filter = {};
+
+      if (feed === "All") {
+        filter = {
+          visibility: "public",
+          $or: [
+            { postCategory: "post" },
+            {
+              postCategory: "reel",
+              sharedToFeed: true,
+            },
+          ],
+        };
+      } else {
+        filter = {
+          userId: { $in: networkUsers },
+          $or: [
+            { postCategory: "post" },
+            {
+              postCategory: "reel",
+              sharedToFeed: true,
+            },
+          ],
+        };
+      }
+
+      const posts = await Post.find(filter)
+        .populate("userId", "name avatar profileImage")
+        .sort({ createdAt: -1 });
+
+      const formattedPosts = posts.map((post) => {
+        const postObj = post.toObject();
+
+        const userProfile = post.userId;
+
+        return {
+          ...postObj,
+
+          // Convert R2 object keys into public URLs
+          imageUrl: getMediaPublicUrl(post.imageUrl),
+          videoUrl: getMediaPublicUrl(post.videoUrl),
+          thumbnail: getMediaPublicUrl(post.thumbnail),
+
+          // Profile picture
+          profileImage:
+            getMediaPublicUrl(post.profileImage) ||
+            getMediaPublicUrl(userProfile?.avatar) ||
+            userProfile?.profileImage ||
+            "",
+
+          author:
+            post.author ||
+            userProfile?.name ||
+            "",
+
+          likesCount: post.likes?.length || 0,
+          commentsCount: post.comments?.length || 0,
+
+          isLiked:
+            post.likes?.some(
+              (id) => id.toString() === req.user.id
+            ) || false,
+
+          isSaved: savedIds.includes(post._id.toString()),
+        };
+      });
+
+      console.log("Student homepage posts:", formattedPosts.length);
+
+      return res.json(formattedPosts);
+    } catch (err) {
+      console.error("Fetch student posts error:", err);
+
+      return res.status(500).json({
+        message: err.message || "Server error",
+      });
     }
-
-    const savedIds = (user.savedPosts || []).map((id) => id.toString());
-
-    const networkUsers = [
-      ...(user.following || []).map((id) => id.toString()),
-      ...(user.connections || []).map((id) => id.toString()),
-      req.user.id.toString(), // include own posts
-    ];
-
-let filter = {};
-
-
-
-
-
-
-if (feed === "All") {
-  filter = {
-    visibility: "public",
-    $or: [
-      { postCategory: "post" },
-      {
-        postCategory: "reel",
-        sharedToFeed: true,
-      },
-    ],
-  };
-} else {
-  filter = {
-    userId: {
-      $in: networkUsers,
-    },
-    $or: [
-      { postCategory: "post" },
-      {
-        postCategory: "reel",
-        sharedToFeed: true,
-      },
-    ],
-  };
-}
-
-
-
-
-
-
-    const posts = await Post.find(filter).sort({ createdAt: -1 });
-
-    const formattedPosts = posts.map((post) => {
-      const postObj = post.toObject();
-
-      return {
-        ...postObj,
-        likesCount: post.likes?.length || 0,
-        commentsCount: post.comments?.length || 0,
-        isLiked:
-          post.likes?.some((id) => id.toString() === req.user.id) || false,
-        isSaved: savedIds.includes(post._id.toString()),
-      };
-    });
-
-    res.json(formattedPosts);
-  } catch (err) {
-    console.error("Fetch student posts error:", err);
-    res.status(500).json({ message: err.message || "Server error" });
   }
-});
+);
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -5090,6 +8298,92 @@ app.delete("/api/student/reels/:reelId", authMiddleware, studentOnly, async (req
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 app.put("/api/student/posts/:postId/like", authMiddleware, studentOnly, async (req, res) => {
   try {
     const post = await Post.findById(req.params.postId);
@@ -5623,6 +8917,12 @@ const StatusSchema = new mongoose.Schema(
       default: "",
     },
 
+    // Cloudflare R2 object key
+r2Key: {
+  type: String,
+  default: "",
+},
+
     cloudinaryPublicId: {
       type: String,
       default: "",
@@ -5710,10 +9010,11 @@ const StatusSchema = new mongoose.Schema(
     ],
 
     expiresAt: {
-      type: Date,
-      required: true,
-      index: { expires: 0 },
-    },
+  type: Date,
+  required: true,
+  index: true,
+},
+
   },
   { timestamps: true }
 );
@@ -5722,22 +9023,31 @@ const Status = mongoose.model("Status", StatusSchema);
 
 
 // ================= CREATE STATUS =================
+
+// ================= CREATE STATUS USING CLOUDFLARE R2 =================
 app.post(
   "/api/student/status",
   authMiddleware,
   studentOnly,
-  upload.single("statusMedia"),
+  statusUpload.single("statusMedia"),
   async (req, res) => {
+    let uploadedMedia = null;
+
     try {
       const caption = req.body?.caption || "";
 
       const student = await UserModel.findById(req.user.id);
+
       if (!student) {
-        return res.status(404).json({ message: "Student not found" });
+        return res.status(404).json({
+          message: "Student not found",
+        });
       }
 
       if (!req.file) {
-        return res.status(400).json({ message: "Image or video file is required" });
+        return res.status(400).json({
+          message: "Image or video file is required",
+        });
       }
 
       const mimeType = req.file.mimetype || "";
@@ -5750,54 +9060,140 @@ app.post(
         });
       }
 
-      const uploadedMedia = await uploadToCloudinary(
-        req.file.buffer,
-        "gronxtiy/status",
-        isVideo ? "video" : "image"
-      );
+      // Upload the disk-based file to Cloudflare R2.
+      uploadedMedia = await uploadStatusToR2(req.file);
+
+      if (!uploadedMedia?.key || !uploadedMedia?.url) {
+        throw new Error(
+          "R2 upload completed without a usable public media URL. Check R2_PUBLIC_BASE_URL."
+        );
+      }
 
       const status = await Status.create({
         userId: student._id,
         author: student.name || "Student",
         profileImage: student.avatar || "",
+
         mediaType: isImage ? "image" : "video",
-        imageUrl: isImage ? uploadedMedia.secure_url : "",
-        videoUrl: isVideo ? uploadedMedia.secure_url : "",
-        cloudinaryPublicId: uploadedMedia.public_id || "",
-        cloudinaryResourceType: isVideo ? "video" : "image",
+        imageUrl: isImage ? uploadedMedia.url : "",
+        videoUrl: isVideo ? uploadedMedia.url : "",
+
+        r2Key: uploadedMedia.key,
+
+        // New R2 uploads do not need Cloudinary identifiers.
+        cloudinaryPublicId: "",
+        cloudinaryResourceType: "",
+
         caption,
         viewers: [],
         reactions: [],
         replies: [],
+
         expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
       });
 
-      res.status(201).json({
+      return res.status(201).json({
         message: "Status posted successfully",
         status,
       });
     } catch (err) {
-      console.error("Create status error:", err);
-      res.status(500).json({ message: err.message || "Server error" });
+      console.error("Create R2 status error:", err);
+
+      // Remove an uploaded R2 object if saving the status failed.
+      if (uploadedMedia?.key) {
+        try {
+          await r2.send(
+            new DeleteObjectCommand({
+              Bucket: process.env.R2_BUCKET_NAME,
+              Key: uploadedMedia.key,
+            })
+          );
+        } catch (deleteError) {
+          console.error(
+            "R2 rollback failed:",
+            deleteError.message
+          );
+        }
+      }
+
+      return res.status(500).json({
+        message: "Status upload failed. Please try again.",
+      });
+    } finally {
+      // Delete the temporary disk file after processing.
+      if (req.file?.path) {
+        const fs = require("fs");
+
+        fs.promises.unlink(req.file.path).catch((err) => {
+          if (err.code !== "ENOENT") {
+            console.error(
+              "Temporary status file cleanup failed:",
+              err.message
+            );
+          }
+        });
+      }
     }
   }
 );
 
-
 // ================= GET ALL ACTIVE STATUS =================
-app.get("/api/student/status", authMiddleware, studentOnly, async (req, res) => {
-  try {
-    const statuses = await Status.find({
-      expiresAt: { $gt: new Date() },
-    }).sort({ createdAt: -1 });
 
-    res.json(statuses);
-  } catch (err) {
-    console.error("Fetch status error:", err);
-    res.status(500).json({ message: err.message || "Server error" });
+
+// ================= GET ALL ACTIVE STUDENT STATUSES =================
+app.get(
+  "/api/student/status",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const statuses = await Status.find({
+        expiresAt: { $gt: new Date() },
+      })
+        .populate("userId", "name avatar profileImage")
+        .sort({ createdAt: -1 });
+
+      const formattedStatuses = statuses.map((status) => {
+        const statusObj = status.toObject();
+        const userProfile = status.userId;
+
+        const profileImage =
+          getMediaPublicUrl(statusObj.profileImage) ||
+          getMediaPublicUrl(userProfile?.avatar) ||
+          userProfile?.profileImage ||
+          "";
+
+        return {
+          ...statusObj,
+
+          // Keep userId as an ID for frontend grouping
+          userId: userProfile?._id || statusObj.userId,
+
+          // Profile picture
+          profileImage,
+          publicImageUrl: profileImage,
+
+          author:
+            statusObj.author ||
+            userProfile?.name ||
+            "Student",
+
+          // Convert status media into public URLs
+          imageUrl: getMediaPublicUrl(statusObj.imageUrl),
+          videoUrl: getMediaPublicUrl(statusObj.videoUrl),
+        };
+      });
+
+      return res.json(formattedStatuses);
+    } catch (err) {
+      console.error("Fetch status error:", err);
+
+      return res.status(500).json({
+        message: err.message || "Server error",
+      });
+    }
   }
-});
-
+);
 
 // ================= GET MY STATUS ONLY =================
 app.get("/api/student/status/me", authMiddleware, studentOnly, async (req, res) => {
@@ -5817,33 +9213,57 @@ app.get("/api/student/status/me", authMiddleware, studentOnly, async (req, res) 
 });
 
 // ================= DELETE STATUS =================
-app.delete("/api/student/status/:id", authMiddleware, studentOnly, async (req, res) => {
-  try {
-    const status = await Status.findOne({
-      _id: req.params.id,
-      userId: req.user.id,
-    });
+// ================= DELETE STATUS =================
+app.delete(
+  "/api/student/status/:id",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const status = await Status.findOne({
+        _id: req.params.id,
+        userId: req.user.id,
+      });
 
-    if (!status) {
-      return res.status(404).json({ message: "Status not found" });
-    }
+      if (!status) {
+        return res.status(404).json({
+          message: "Status not found",
+        });
+      }
 
-    if (status.cloudinaryPublicId) {
-      await cloudinary.uploader.destroy(status.cloudinaryPublicId, {
-        resource_type: status.cloudinaryResourceType || "image",
+      // Delete new R2 media first.
+      if (status.r2Key) {
+        await r2.send(
+          new DeleteObjectCommand({
+            Bucket: process.env.R2_BUCKET_NAME,
+            Key: status.r2Key,
+          })
+        );
+      } else if (status.cloudinaryPublicId) {
+        // Backward compatibility for old Cloudinary statuses.
+        await cloudinary.uploader.destroy(
+          status.cloudinaryPublicId,
+          {
+            resource_type:
+              status.cloudinaryResourceType || "image",
+          }
+        );
+      }
+
+      await Status.deleteOne({ _id: status._id });
+
+      return res.json({
+        message: "Status deleted permanently",
+      });
+    } catch (err) {
+      console.error("Delete status error:", err);
+
+      return res.status(500).json({
+        message: "Failed to delete status media",
       });
     }
-
-    await Status.deleteOne({ _id: status._id });
-
-    res.json({ message: "Status deleted permanently" });
-  } catch (err) {
-    console.error("Delete status error:", err);
-    res.status(500).json({ message: err.message || "Server error" });
   }
-});
-
-
+);
 
 
 
@@ -6059,86 +9479,59 @@ const AdminSchema = new mongoose.Schema(
 const Admin = mongoose.model("Admin", AdminSchema);
 
 // ================= ADMIN ONLY =================
-const adminOnly = (req, res, next) => {
-  if (!req.user || req.user.role !== "admin") {
-    return res.status(403).json({ message: "Only admin allowed" });
-  }
-  next();
-};
+// ================= ADMIN REGISTER DISABLED =================
 
-// ================= ADMIN REGISTER =================
 app.post("/api/admin/register", async (req, res) => {
-  try {
-    let { name, email, password, confirmPassword } = req.body;
-
-    email = email?.trim().toLowerCase();
-
-    if (!name || !email || !password || !confirmPassword) {
-      return res.status(400).json({ message: "All fields required" });
-    }
-
-    if (password !== confirmPassword) {
-      return res.status(400).json({ message: "Passwords do not match" });
-    }
-
-    const existingAdmin = await Admin.findOne({ email });
-    if (existingAdmin) {
-      return res.status(400).json({ message: "Admin already exists" });
-    }
-
-    const hashedPassword = await bcrypt.hash(password, 10);
-
-    const admin = await Admin.create({
-      name,
-      email,
-      password: hashedPassword,
-      role: "admin",
-      isVerified: true,
-    });
-
-    return res.status(201).json({
-      message: "Admin registered successfully",
-      admin: {
-        _id: admin._id,
-        name: admin.name,
-        email: admin.email,
-        role: admin.role,
-        isVerified: admin.isVerified,
-      },
-    });
-  } catch (err) {
-    console.error("Admin register error:", err);
-    return res.status(500).json({ message: err.message || "Server error" });
-  }
+  return res.status(403).json({
+    message: "Admin registration is disabled",
+  });
 });
 
+
 // ================= ADMIN LOGIN =================
+
 app.post("/api/admin/login", async (req, res) => {
   try {
     let { email, password } = req.body;
 
     email = email?.trim().toLowerCase();
 
-    if (!email || !password) {
-      return res.status(400).json({ message: "Email and password are required" });
+    // Fixed admin credentials
+    if (
+      email !== "adminsai@gronxtiy.com" ||
+      password !== "Sai@1234"
+    ) {
+      return res.status(401).json({
+        message: "Invalid admin credentials",
+      });
     }
 
-    const admin = await Admin.findOne({ email });
+    let admin = await Admin.findOne({
+      email: "adminsai@gronxtiy.com",
+    });
 
+    // Create admin account if it doesn't exist
     if (!admin) {
-      return res.status(404).json({ message: "Admin not found" });
-    }
-
-    const isMatch = await bcrypt.compare(password, admin.password);
-    if (!isMatch) {
-      return res.status(400).json({ message: "Invalid password" });
+      admin = await Admin.create({
+        name: "Gronxtiy Admin",
+        email: "adminsai@gronxtiy.com",
+        password: "Sai@1234",
+        role: "admin",
+        isVerified: true,
+      });
+    } else if (admin.password !== "Sai@1234") {
+      // Update old password/hash to plain text once
+      admin.password = "Sai@1234";
+      admin.role = "admin";
+      admin.isVerified = true;
+      await admin.save();
     }
 
     const token = jwt.sign(
       {
         id: admin._id,
         email: admin.email,
-        role: admin.role,
+        role: "admin",
       },
       process.env.JWT_SECRET || "secret123",
       { expiresIn: "1d" }
@@ -6146,28 +9539,50 @@ app.post("/api/admin/login", async (req, res) => {
 
     res.cookie("token", token, {
       httpOnly: true,
-      secure: false,
+      secure: process.env.NODE_ENV === "production",
       sameSite: "lax",
       maxAge: 24 * 60 * 60 * 1000,
     });
 
-
-
     return res.json({
       message: "Admin login successful",
-      role: admin.role,
+      token,
+      role: "admin",
       user: {
         _id: admin._id,
         name: admin.name,
         email: admin.email,
-        role: admin.role,
+        role: "admin",
       },
     });
+
   } catch (err) {
     console.error("Admin login error:", err);
-    return res.status(500).json({ message: err.message || "Server error" });
+
+    return res.status(500).json({
+      message: err.message || "Server error",
+    });
   }
 });
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 // ================= ADMIN DASHBOARD =================
 app.get("/api/admin/dashboard", authMiddleware, adminOnly, async (req, res) => {
@@ -7341,58 +10756,167 @@ app.get("/api/student/course-profile/me", authMiddleware, studentOnly, async (re
 
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 app.post(
   "/api/student/courses",
   authMiddleware,
   studentOnly,
-  upload.fields([
-    { name: "video", maxCount: 1 },
-    { name: "thumbnail", maxCount: 1 },
-  ]),
   async (req, res) => {
     try {
-      const { title, description, profileName } = req.body;
+      const {
+        title,
+        description,
+        profileName,
+        videoSessionId,
+        thumbnailSessionId,
+        videoUrl,
+        thumbnailUrl,
+      } = req.body;
 
       const user = await UserModel.findById(req.user.id);
+
       if (!user) {
-        return res.status(404).json({ message: "Student not found" });
+        return res.status(404).json({
+          message: "Student not found",
+        });
       }
 
-      if (!title?.trim()) {
-        return res.status(400).json({ message: "Course title is required" });
+      if (typeof title !== "string" || !title.trim()) {
+        return res.status(400).json({
+          message: "Course title is required",
+        });
       }
 
-      const videoFile = req.files?.video?.[0];
-      const thumbnailFile = req.files?.thumbnail?.[0];
+      // Validate manually entered URLs
+      const validateMediaUrl = (value, fieldName) => {
+        if (typeof value !== "string" || !value.trim()) {
+          return "";
+        }
 
-      if (!videoFile) {
-        return res.status(400).json({ message: "Video file is required" });
+        let parsed;
+
+        try {
+          parsed = new URL(value.trim());
+        } catch {
+          throw new Error(`Please enter a valid ${fieldName} URL`);
+        }
+
+        if (!["http:", "https:"].includes(parsed.protocol)) {
+          throw new Error(`${fieldName} must use HTTP or HTTPS`);
+        }
+
+        return parsed.href;
+      };
+
+      let finalVideoUrl = "";
+      let finalThumbnailUrl = "";
+
+      // VIDEO: R2 upload OR URL
+      if (videoSessionId) {
+        if (!mongoose.isValidObjectId(videoSessionId)) {
+          return res.status(400).json({
+            message: "Invalid video upload session",
+          });
+        }
+
+        const videoSession = await CourseUploadSession.findOne({
+          _id: videoSessionId,
+          userId: req.user.id,
+          mediaType: "video",
+          status: "completed",
+          expiresAt: { $gt: new Date() },
+        });
+
+        if (!videoSession) {
+          return res.status(400).json({
+            message: "Video upload is incomplete or expired",
+          });
+        }
+
+        finalVideoUrl = createPublicUrl(videoSession.r2Key);
+      } else {
+        finalVideoUrl = validateMediaUrl(videoUrl, "video");
       }
 
-      if (!thumbnailFile) {
-        return res.status(400).json({ message: "Thumbnail image is required" });
+      if (!finalVideoUrl) {
+        return res.status(400).json({
+          message: "Please upload a video or enter a video URL",
+        });
       }
 
-      if (!videoFile.mimetype.startsWith("video/")) {
-        return res.status(400).json({ message: "Only video file is allowed" });
+      // THUMBNAIL: R2 upload OR URL
+      if (thumbnailSessionId) {
+        if (!mongoose.isValidObjectId(thumbnailSessionId)) {
+          return res.status(400).json({
+            message: "Invalid thumbnail upload session",
+          });
+        }
+
+        const thumbnailSession = await CourseUploadSession.findOne({
+          _id: thumbnailSessionId,
+          userId: req.user.id,
+          mediaType: "thumbnail",
+          status: "completed",
+          expiresAt: { $gt: new Date() },
+        });
+
+        if (!thumbnailSession) {
+          return res.status(400).json({
+            message: "Thumbnail upload is incomplete or expired",
+          });
+        }
+
+        finalThumbnailUrl = createPublicUrl(thumbnailSession.r2Key);
+      } else {
+        finalThumbnailUrl = validateMediaUrl(
+          thumbnailUrl,
+          "thumbnail image"
+        );
       }
 
-      if (!thumbnailFile.mimetype.startsWith("image/")) {
-        return res.status(400).json({ message: "Only image thumbnail is allowed" });
+      if (!finalThumbnailUrl) {
+        return res.status(400).json({
+          message: "Please upload a thumbnail or enter a thumbnail URL",
+        });
       }
 
-      const uploadedVideo = await uploadToCloudinary(
-        videoFile.buffer,
-        "gronxtiy/courses/videos",
-        "video"
-      );
-
-      const uploadedThumbnail = await uploadToCloudinary(
-        thumbnailFile.buffer,
-        "gronxtiy/courses/thumbnails",
-        "image"
-      );
-
+      // Create course
       const course = await Course.create({
         userId: user._id,
         title: title.trim(),
@@ -7400,20 +10924,21 @@ app.post(
         profileName: profileName?.trim() || user.name || "Student",
         author: user.name || "Student",
         profileImage: user.avatar || "",
-        videoUrl: uploadedVideo.secure_url || "",
-        thumbnail: uploadedThumbnail.secure_url || "",
-        cloudinaryVideoPublicId: uploadedVideo.public_id || "",
-        cloudinaryThumbnailPublicId: uploadedThumbnail.public_id || "",
+        videoUrl: finalVideoUrl,
+        thumbnail: finalThumbnailUrl,
+        cloudinaryVideoPublicId: "",
+        cloudinaryThumbnailPublicId: "",
       });
 
+      // Update student's course content
       if (!Array.isArray(user.coursesContent)) {
         user.coursesContent = [];
       }
 
       user.coursesContent.unshift({
         id: course._id.toString(),
-        title: course.title || "",
-        thumbnail: course.thumbnail || "",
+        title: course.title,
+        thumbnail: course.thumbnail,
         type: "course",
         views: 0,
       });
@@ -7426,10 +10951,58 @@ app.post(
       });
     } catch (err) {
       console.error("Create course error:", err);
-      return res.status(500).json({ message: err.message || "Server error" });
+
+      return res.status(500).json({
+        message: err.message || "Failed to create course",
+      });
     }
   }
 );
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -8692,7 +12265,7 @@ const ConversationSchema = new mongoose.Schema(
 
     lastMessageType: {
       type: String,
-      enum: ["text", "image", "video", "audio", "sticker", "call", "system"],
+      enum: ["text", "image", "video", "audio", "sticker", "call", "system","reel",],
       default: "text",
     },
 
@@ -8736,9 +12309,17 @@ const MessageSchema = new mongoose.Schema(
 
     messageType: {
       type: String,
-      enum: ["text", "image", "video", "audio", "sticker", "call", "system"],
+      enum: ["text", "image", "video", "audio", "sticker", "call", "system","reel",],
       default: "text",
     },
+
+    
+reelId: {
+  type: mongoose.Schema.Types.ObjectId,
+  ref: "Post",
+  default: null,
+},
+
 
     text: {
       type: String,
@@ -8910,7 +12491,6 @@ const chatMediaUpload = multer({
 
 
 
-
 app.post(
   "/api/chat/upload-media",
   authMiddleware,
@@ -8925,7 +12505,6 @@ app.post(
               : err.message || "Invalid media file.",
         });
       }
-
       next();
     });
   },
@@ -8946,31 +12525,30 @@ app.post(
         });
       }
 
-      const resourceType = isVideo ? "video" : "image";
+      const result = await uploadToR2(
+        req.file.buffer,
+        "chat-media",
+        "chat",
+        req.file.mimetype
+      );
 
-      const result = await new Promise((resolve, reject) => {
-        const stream = cloudinary.uploader.upload_stream(
-          {
-            folder: "gronxity/chat-media",
-            resource_type: resourceType,
-          },
-          (error, uploadedFile) => {
-            if (error) return reject(error);
-            resolve(uploadedFile);
-          }
-        );
+      const baseUrl = process.env.R2_PUBLIC_BASE_URL?.replace(/\/+$/, "");
 
-        stream.end(req.file.buffer);
-      });
+      if (!baseUrl) {
+        throw new Error("R2_PUBLIC_BASE_URL is not configured.");
+      }
+
+      const mediaUrl = `${baseUrl}/${result.key}`;
 
       return res.status(200).json({
         message: "Media uploaded successfully",
-        url: result.secure_url,
-        secure_url: result.secure_url,
-        resourceType,
+        url: mediaUrl,
+        secure_url: mediaUrl,
+        key: result.key,
+        resourceType: isVideo ? "video" : "image",
       });
     } catch (err) {
-      console.error("Chat media upload error:", err);
+      console.error("Chat R2 media upload error:", err);
 
       return res.status(500).json({
         message: "Could not upload media. Please try again.",
@@ -8978,6 +12556,18 @@ app.post(
     }
   }
 );
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 
@@ -9047,12 +12637,14 @@ app.get("/api/chat/:conversationId/messages", authMiddleware, studentOnly, async
     }
 
     const messages = await Message.find({
-      conversationId: conversation._id,
-      deletedFor: { $ne: req.user.id },
-      isDeleted: false,
-    })
-      .populate("sender", "name avatar")
-      .sort({ createdAt: 1 });
+  conversationId: conversation._id,
+  deletedFor: { $ne: req.user.id },
+  isDeleted: false,
+})
+  .populate("sender", "name avatar")
+  .populate("reelId")
+  .sort({ createdAt: 1 });
+
 
     res.json({
       conversation: {
@@ -9071,103 +12663,200 @@ app.get("/api/chat/:conversationId/messages", authMiddleware, studentOnly, async
 });
 
 // send message
-app.post("/api/chat/:conversationId/message", authMiddleware, studentOnly, async (req, res) => {
-  try {
-    const {
-      text = "",
-      image = "",
-      video = "",
-      audio = "",
-      sticker = "",
-      thumbnail = "",
-      duration = "",
-      messageType = "text",
-    } = req.body;
 
-    const conversation = await getConversationOrFail(req.params.conversationId);
 
-    if (!conversation) {
-      return res.status(404).json({ message: "Conversation not found" });
+app.post(
+  "/api/chat/:conversationId/message",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const {
+        text = "",
+        image = "",
+        video = "",
+        audio = "",
+        sticker = "",
+        thumbnail = "",
+        duration = "",
+        messageType = "text",
+        reelId = null,
+      } = req.body;
+
+      const conversation = await getConversationOrFail(
+        req.params.conversationId
+      );
+
+      if (!conversation) {
+        return res.status(404).json({
+          message: "Conversation not found",
+        });
+      }
+
+      if (!isConversationMember(conversation, req.user.id)) {
+        return res.status(403).json({
+          message: "Access denied",
+        });
+      }
+
+      if (
+        conversation.blockedBy &&
+        String(conversation.blockedBy) !== String(req.user.id)
+      ) {
+        return res.status(403).json({
+          message: "You are blocked. Cannot send message.",
+        });
+      }
+
+      const otherUserId = getOtherMember(
+        conversation,
+        req.user.id
+      );
+
+      if (!otherUserId) {
+        return res.status(400).json({
+          message: "Invalid conversation",
+        });
+      }
+
+      const cleanText = String(text || "").trim();
+      const cleanImage = String(image || "").trim();
+      const cleanVideo = String(video || "").trim();
+      const cleanAudio = String(audio || "").trim();
+      const cleanSticker = String(sticker || "").trim();
+
+      const allowedTypes = [
+        "text",
+        "image",
+        "video",
+        "audio",
+        "sticker",
+        "reel",
+      ];
+
+      if (!allowedTypes.includes(messageType)) {
+        return res.status(400).json({
+          message: "Invalid message type",
+        });
+      }
+
+      let validReelId = null;
+
+      if (messageType === "reel") {
+        if (
+          !reelId ||
+          !mongoose.Types.ObjectId.isValid(reelId)
+        ) {
+          return res.status(400).json({
+            message: "A valid reel ID is required.",
+          });
+        }
+
+        const reel = await Post.findOne({
+          _id: reelId,
+          postCategory: "reel",
+        });
+
+        if (!reel) {
+          return res.status(404).json({
+            message: "Reel not found.",
+          });
+        }
+
+        validReelId = reel._id;
+      } else {
+        const hasContent =
+          messageType === "text"
+            ? !!cleanText
+            : messageType === "image"
+              ? !!cleanImage
+              : messageType === "video"
+                ? !!cleanVideo
+                : messageType === "audio"
+                  ? !!cleanAudio
+                  : messageType === "sticker"
+                    ? !!cleanSticker
+                    : false;
+
+        if (!hasContent) {
+          return res.status(400).json({
+            message: "Message content is required",
+          });
+        }
+      }
+
+      const newMessage = await Message.create({
+        conversationId: conversation._id,
+        sender: req.user.id,
+        receiver: otherUserId,
+        text: cleanText,
+        image: cleanImage,
+        video: cleanVideo,
+        audio: cleanAudio,
+        sticker: cleanSticker,
+        thumbnail: thumbnail || "",
+        duration: duration || "",
+        messageType,
+        reelId: validReelId,
+        seenBy: [req.user.id],
+      });
+
+      let preview = cleanText;
+
+      if (messageType === "image") preview = "📷 Image";
+      if (messageType === "video") preview = "🎥 Video";
+      if (messageType === "audio") preview = "🎤 Voice message";
+      if (messageType === "sticker") preview = "😊 Sticker";
+      if (messageType === "reel") preview = "🎬 Shared a reel";
+
+      conversation.lastMessage = preview;
+      conversation.lastMessageType = messageType;
+      conversation.lastMessageSender = req.user.id;
+      conversation.lastMessageAt = new Date();
+
+      if (Array.isArray(conversation.deletedFor)) {
+        conversation.deletedFor = [];
+      }
+
+      await conversation.save();
+
+      const populatedMessage = await Message.findById(
+        newMessage._id
+      )
+        .populate("sender", "name avatar")
+        .populate("reelId");
+
+      io.to(String(conversation._id)).emit(
+        "new_message",
+        populatedMessage
+      );
+
+      io.to(String(otherUserId)).emit("conversation_updated");
+      io.to(String(req.user.id)).emit("conversation_updated");
+
+      return res.status(201).json({
+        message: "Message sent successfully",
+        chatMessage: populatedMessage,
+      });
+    } catch (err) {
+      console.error("Send message error:", err);
+
+      return res.status(500).json({
+        message: err.message || "Server error",
+      });
     }
-
-    if (!isConversationMember(conversation, req.user.id)) {
-      return res.status(403).json({ message: "Access denied" });
-    }
-
-    if (conversation.blockedBy && String(conversation.blockedBy) !== String(req.user.id)) {
-      return res.status(403).json({ message: "You are blocked. Cannot send message." });
-    }
-
-    const otherUserId = getOtherMember(conversation, req.user.id);
-
-    if (!otherUserId) {
-      return res.status(400).json({ message: "Invalid conversation" });
-    }
-
-    const cleanText = String(text || "").trim();
-    const cleanImage = String(image || "").trim();
-    const cleanVideo = String(video || "").trim();
-    const cleanAudio = String(audio || "").trim();
-    const cleanSticker = String(sticker || "").trim();
-
-    if (!cleanText && !cleanImage && !cleanVideo && !cleanAudio && !cleanSticker) {
-      return res.status(400).json({ message: "Message content is required" });
-    }
-
-    const allowedTypes = ["text", "image", "video", "audio", "sticker"];
-    if (!allowedTypes.includes(messageType)) {
-      return res.status(400).json({ message: "Invalid message type" });
-    }
-
-    const newMessage = await Message.create({
-      conversationId: conversation._id,
-      sender: req.user.id,
-      receiver: otherUserId,
-      text: cleanText,
-      image: cleanImage,
-      video: cleanVideo,
-      audio: cleanAudio,
-      sticker: cleanSticker,
-      thumbnail: thumbnail || "",
-      duration: duration || "",
-      messageType,
-      seenBy: [req.user.id],
-    });
-
-    let preview = cleanText;
-    if (messageType === "image") preview = "📷 Image";
-    if (messageType === "video") preview = "🎥 Video";
-    if (messageType === "audio") preview = "🎤 Voice message";
-    if (messageType === "sticker") preview = "😊 Sticker";
-
-    conversation.lastMessage = preview || "New message";
-    conversation.lastMessageType = messageType;
-    conversation.lastMessageSender = req.user.id;
-    conversation.lastMessageAt = new Date();
-
-    if (Array.isArray(conversation.deletedFor) && conversation.deletedFor.length) {
-      conversation.deletedFor = [];
-    }
-
-    await conversation.save();
-
-    const populatedMessage = await Message.findById(newMessage._id).populate(
-      "sender",
-      "name avatar"
-    );
-
-    io.to(String(conversation._id)).emit("new_message", populatedMessage);
-    io.to(String(otherUserId)).emit("conversation_updated");
-
-    res.status(201).json({
-      message: "Message sent successfully",
-      chatMessage: populatedMessage,
-    });
-  } catch (err) {
-    console.error("Send message error:", err);
-    res.status(500).json({ message: err.message || "Server error" });
   }
-});
+);
+
+
+
+
+
+
+
+
+
+
 
 // mark seen
 app.put("/api/chat/:conversationId/seen", authMiddleware, studentOnly, async (req, res) => {
@@ -9533,6 +13222,26 @@ app.post("/api/chat/create", authMiddleware, studentOnly, async (req, res) => {
 // =========== cloudanary=============//
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 app.put(
   "/api/student/profile/upload-media",
   authMiddleware,
@@ -9546,51 +13255,61 @@ app.put(
         return res.status(400).json({ message: "No file uploaded" });
       }
 
-      if (!["avatar", "coverImage", "introVideo"].includes(mediaType)) {
+      const folders = {
+        avatar: "gronxtiy/profile/avatar",
+        coverImage: "gronxtiy/profile/cover",
+        introVideo: "gronxtiy/profile/intro-video",
+      };
+
+      if (!folders[mediaType]) {
         return res.status(400).json({ message: "Invalid mediaType" });
       }
 
       const user = await UserModel.findById(req.user.id);
+
       if (!user) {
         return res.status(404).json({ message: "Student not found" });
       }
 
-      let folder = "gronxtiy/profile";
-      let resourceType = "image";
-
-      if (mediaType === "avatar") {
-        folder = "gronxtiy/profile/avatar";
-        resourceType = "image";
-      } else if (mediaType === "coverImage") {
-        folder = "gronxtiy/profile/cover";
-        resourceType = "image";
-      } else if (mediaType === "introVideo") {
-        folder = "gronxtiy/profile/intro-video";
-        resourceType = "video";
-      }
-
-      const result = await uploadToCloudinary(
+      const result = await uploadToR2(
         req.file.buffer,
-        folder,
-        resourceType
+        folders[mediaType],
+        mediaType,
+        req.file.mimetype
       );
 
-      if (mediaType === "avatar") user.avatar = result.secure_url;
-      if (mediaType === "coverImage") user.coverImage = result.secure_url;
-      if (mediaType === "introVideo") user.introVideoUrl = result.secure_url;
+      const publicUrl = createPublicUrl(result.key);
+
+      if (mediaType === "avatar") {
+        user.avatar = result.key;
+      } else if (mediaType === "coverImage") {
+        user.coverImage = result.key;
+      } else {
+        user.introVideoUrl = result.key;
+      }
 
       await user.save();
 
       return res.json({
-        message: `${mediaType} uploaded successfully`,
+        message: `${mediaType} uploaded successfully to R2`,
         profile: buildProfileResponse(user),
+        media: {
+          key: result.key,
+          url: publicUrl,
+          contentType: result.contentType,
+        },
       });
     } catch (err) {
-      console.error("Upload profile media error:", err);
-      return res.status(500).json({ message: err.message || "Server error" });
+      console.error("R2 profile media upload error:", err);
+
+      return res.status(500).json({
+        message: err.message || "Failed to upload profile media",
+      });
     }
   }
 );
+
+
 
 savedPosts: [
   {
@@ -9598,6 +13317,32 @@ savedPosts: [
     ref: "Post"
   }
 ]
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 app.get(
@@ -9653,6 +13398,40 @@ app.get(
     }
   }
 );
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 app.get("/api/student/posts/:id", authMiddleware, async (req, res) => {
@@ -9778,6 +13557,1405 @@ app.get(
 
 
 
+
+app.post(
+  "/api/student/share/reel",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const { receiverId, reelId } = req.body;
+      const senderId = req.user.id;
+
+      // Validate required fields
+      if (!receiverId || !reelId) {
+        return res.status(400).json({
+          message: "Receiver ID and reel ID are required.",
+        });
+      }
+
+      if (
+        !mongoose.Types.ObjectId.isValid(receiverId) ||
+        !mongoose.Types.ObjectId.isValid(reelId)
+      ) {
+        return res.status(400).json({
+          message: "Invalid receiver ID or reel ID.",
+        });
+      }
+
+      if (String(senderId) === String(receiverId)) {
+        return res.status(400).json({
+          message: "You cannot share a reel with yourself.",
+        });
+      }
+
+      // Find sender, receiver and the existing reel
+      const [sender, receiver, reel] = await Promise.all([
+        UserModel.findById(senderId).select("_id name connections"),
+        UserModel.findById(receiverId).select("_id name"),
+        Post.findOne({
+          _id: reelId,
+          postCategory: "reel",
+        }),
+      ]);
+
+      if (!sender) {
+        return res.status(404).json({
+          message: "Your student account was not found.",
+        });
+      }
+
+      if (!receiver) {
+        return res.status(404).json({
+          message: "Recipient not found.",
+        });
+      }
+
+      if (!reel) {
+        return res.status(404).json({
+          message: "Reel not found.",
+        });
+      }
+
+      // Only allow sharing with existing connections
+      const isConnected = (sender.connections || []).some(
+        (id) => String(id) === String(receiverId)
+      );
+
+      if (!isConnected) {
+        return res.status(403).json({
+          message: "You can only share reels with your connections.",
+        });
+      }
+
+      // Find or create the exact two-member conversation
+      let conversation = await Conversation.findOne({
+        members: { $all: [senderId, receiverId] },
+        $expr: { $eq: [{ $size: "$members" }, 2] },
+      });
+
+      if (!conversation) {
+        conversation = await Conversation.create({
+          members: [senderId, receiverId],
+          isAcceptedConnection: true,
+        });
+      }
+
+      // Match the block behavior used by your regular chat route
+      if (
+        conversation.blockedBy &&
+        String(conversation.blockedBy) !== String(senderId)
+      ) {
+        return res.status(403).json({
+          message: "You are blocked. Cannot send a reel.",
+        });
+      }
+
+      // Save a reference to the existing reel, not a URL or a duplicate video
+      const newMessage = await Message.create({
+        conversationId: conversation._id,
+        sender: senderId,
+        receiver: receiverId,
+        messageType: "reel",
+        reelId: reel._id,
+        text: "",
+        seenBy: [senderId],
+      });
+
+      // Update the conversation list preview
+      conversation.lastMessage = "🎬 Shared a reel";
+      conversation.lastMessageType = "reel";
+      conversation.lastMessageSender = senderId;
+      conversation.lastMessageAt = new Date();
+
+      if (Array.isArray(conversation.deletedFor)) {
+        conversation.deletedFor = [];
+      }
+
+      await conversation.save();
+
+      // Return the sender and reel data for rendering in the chat
+      const populatedMessage = await Message.findById(newMessage._id)
+        .populate("sender", "name avatar")
+        .populate("reelId");
+
+      // Notify chat participants through existing Socket.IO events
+      io.to(String(conversation._id)).emit(
+        "new_message",
+        populatedMessage
+      );
+
+      io.to(String(receiverId)).emit("conversation_updated");
+      io.to(String(senderId)).emit("conversation_updated");
+
+      return res.status(201).json({
+        message: "Reel shared successfully.",
+        conversationId: conversation._id,
+        chatMessage: populatedMessage,
+      });
+    } catch (error) {
+      console.error("Share reel error:", error);
+
+      return res.status(500).json({
+        message: "Failed to share reel.",
+      });
+    }
+  }
+);
+
+
+
+
+
+// Update student phone number
+app.put(
+  "/api/student/phone-number",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const { phoneNumber } = req.body;
+
+      if (typeof phoneNumber !== "string") {
+        return res.status(400).json({
+          message: "Phone number is required.",
+        });
+      }
+
+      const normalizedPhone = phoneNumber.trim();
+
+      // Allow an empty number to clear the saved phone number.
+      if (
+        normalizedPhone &&
+        !/^\+[1-9]\d{6,14}$/.test(normalizedPhone)
+      ) {
+        return res.status(400).json({
+          message: "Enter a valid international phone number.",
+        });
+      }
+
+      const user = await UserModel.findByIdAndUpdate(
+        req.user.id,
+        { $set: { phoneNumber: normalizedPhone } },
+        { new: true, runValidators: true, select: "phoneNumber" }
+      );
+
+      if (!user) {
+        return res.status(404).json({
+          message: "Student not found.",
+        });
+      }
+
+      return res.status(200).json({
+        message: "Phone number saved successfully.",
+        phoneNumber: user.phoneNumber,
+      });
+    } catch (error) {
+      console.error("Phone number update error:", error);
+
+      return res.status(500).json({
+        message: "Failed to save phone number.",
+      });
+    }
+  }
+);
+
+
+
+
+
+app.get(
+  "/api/student/videos/database-count",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const totalVideos = await Post.countDocuments({
+        videoUrl: { $exists: true, $nin: ["", null] },
+      });
+
+      console.log("TOTAL VIDEOS IN MONGODB:", totalVideos);
+
+      res.json({
+        success: true,
+        totalVideos,
+      });
+    } catch (error) {
+      console.error(error);
+      res.status(500).json({
+        success: false,
+        message: error.message,
+      });
+    }
+  }
+);
+
+
+
+
+
+
+
+
+// ============================================
+// WALK-IN DRIVE MODEL
+// ============================================
+
+const WalkInDriveSchema = new mongoose.Schema(
+  {
+    recruiterId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "Recruiter",
+      required: true,
+      index: true,
+    },
+
+    companyName: {
+      type: String,
+      required: function () {
+        return this.status === "published";
+      },
+      trim: true,
+    },
+
+    companyLogo: {
+      type: String,
+      default: "",
+    },
+
+    jobTitle: {
+      type: String,
+      required: function () {
+        return this.status === "published";
+      },
+      trim: true,
+    },
+
+    description: {
+      type: String,
+      required: function () {
+        return this.status === "published";
+      },
+      trim: true,
+    },
+
+    skills: {
+      type: [String],
+      default: [],
+    },
+
+    qualification: {
+      type: String,
+      default: "",
+    },
+
+    experience: {
+      type: String,
+      default: "",
+    },
+
+    minSalary: {
+      type: Number,
+      default: null,
+    },
+
+    maxSalary: {
+      type: Number,
+      default: null,
+    },
+
+    vacancies: {
+      type: Number,
+      default: 1,
+      min: 1,
+    },
+
+    interviewDate: {
+      type: String,
+      required: function () {
+        return this.status === "published";
+      },
+    },
+
+    startTime: {
+      type: String,
+      required: function () {
+        return this.status === "published";
+      },
+    },
+
+    endTime: {
+      type: String,
+      required: function () {
+        return this.status === "published";
+      },
+    },
+
+    city: {
+      type: String,
+      required: function () {
+        return this.status === "published";
+      },
+      trim: true,
+    },
+
+    area: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    state: {
+      type: String,
+      default: "",
+      trim: true,
+    },
+
+    address: {
+      type: String,
+      required: function () {
+        return this.status === "published";
+      },
+      trim: true,
+    },
+
+    contactPerson: {
+      type: String,
+      default: "",
+    },
+
+    contactEmail: {
+      type: String,
+      default: "",
+    },
+
+    contactPhone: {
+      type: String,
+      default: "",
+    },
+
+    instructions: {
+      type: String,
+      default: "",
+    },
+
+    status: {
+      type: String,
+      enum: ["draft", "published", "expired"],
+      default: "draft",
+      index: true,
+    },
+  },
+  { timestamps: true }
+);
+
+WalkInDriveSchema.index({
+  status: 1,
+  interviewDate: 1,
+  city: 1,
+});
+
+const WalkInDrive = mongoose.model(
+  "WalkInDrive",
+  WalkInDriveSchema
+);
+
+
+// ============================================
+// WALK-IN APPLICATION MODEL
+// ============================================
+
+const WalkInApplicationSchema = new mongoose.Schema(
+  {
+    walkInDriveId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "WalkInDrive",
+      required: true,
+      index: true,
+    },
+
+    studentId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      required: true,
+      index: true,
+    },
+
+    status: {
+      type: String,
+      enum: ["pending", "shortlisted", "rejected"],
+      default: "pending",
+    },
+
+    appliedAt: {
+      type: Date,
+      default: Date.now,
+    },
+
+    recruiterNote: {
+      type: String,
+      default: "",
+    },
+  },
+  { timestamps: true }
+);
+
+// Prevent duplicate applications by the same student.
+WalkInApplicationSchema.index(
+  { walkInDriveId: 1, studentId: 1 },
+  { unique: true }
+);
+
+const WalkInApplication = mongoose.model(
+  "WalkInApplication",
+  WalkInApplicationSchema
+);
+
+
+
+
+
+
+
+
+
+
+// --------------------------------------------------
+// HELPERS
+// --------------------------------------------------
+
+function getTodayDate() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: INDIA_TIME_ZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+function getTomorrowDate() {
+  const [year, month, day] = getTodayDate().split("-").map(Number);
+  const tomorrow = new Date(Date.UTC(year, month - 1, day + 1));
+
+  return [
+    tomorrow.getUTCFullYear(),
+    String(tomorrow.getUTCMonth() + 1).padStart(2, "0"),
+    String(tomorrow.getUTCDate()).padStart(2, "0"),
+  ].join("-");
+}
+
+function isValidDateString(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value || "")) {
+    return false;
+  }
+
+  const [year, month, day] = value.split("-").map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
+  );
+}
+
+function parseSkills(value) {
+  if (Array.isArray(value)) {
+    return value.map((item) => String(item).trim()).filter(Boolean);
+  }
+
+  if (typeof value === "string") {
+    try {
+      const parsed = JSON.parse(value);
+
+      if (Array.isArray(parsed)) {
+        return parsed.map((item) => String(item).trim()).filter(Boolean);
+      }
+    } catch (_) {
+      return value.split(",").map((item) => item.trim()).filter(Boolean);
+    }
+  }
+
+  return [];
+}
+
+function parseOptionalNumber(value) {
+  if (value === "" || value === null || value === undefined) {
+    return null;
+  }
+
+  const number = Number(value);
+  return Number.isFinite(number) ? number : null;
+}
+
+function serializeDrive(drive) {
+  const item = drive.toObject ? drive.toObject() : drive;
+
+  return {
+    ...item,
+    companyLogoUrl: item.companyLogo
+  ? getMediaPublicUrl(item.companyLogo)
+  : "",
+  };
+}
+
+async function expireOldDrives() {
+  const today = getTodayDate();
+
+  await WalkInDrive.updateMany(
+    {
+      status: "published",
+      interviewDate: { $lt: today },
+    },
+    {
+      $set: { status: "expired" },
+    }
+  );
+}
+
+function validatePublishedDrive(data) {
+  const requiredFields = [
+    "companyName",
+    "jobTitle",
+    "description",
+    "interviewDate",
+    "startTime",
+    "endTime",
+    "city",
+    "address",
+  ];
+
+  for (const field of requiredFields) {
+    if (!String(data[field] || "").trim()) {
+      return `${field} is required before publishing`;
+    }
+  }
+
+  if (!isValidDateString(data.interviewDate)) {
+    return "Please provide a valid interview date";
+  }
+
+  if (data.interviewDate < getTodayDate()) {
+    return "Interview date cannot be in the past";
+  }
+
+  const timePattern = /^([01]\d|2[0-3]):[0-5]\d$/;
+
+  if (
+    !timePattern.test(data.startTime) ||
+    !timePattern.test(data.endTime)
+  ) {
+    return "Please provide valid interview times";
+  }
+
+  if (data.endTime <= data.startTime) {
+    return "End time must be later than start time";
+  }
+
+  if (
+    data.minSalary !== null &&
+    data.maxSalary !== null &&
+    data.minSalary > data.maxSalary
+  ) {
+    return "Minimum salary cannot exceed maximum salary";
+  }
+
+  return null;
+}
+
+function getDriveData(body, recruiter) {
+  return {
+    companyName: String(
+      body.companyName || recruiter.company || ""
+    ).trim(),
+
+    jobTitle: String(body.jobTitle || "").trim(),
+    description: String(body.description || "").trim(),
+
+    skills: parseSkills(body.skills),
+
+    qualification: String(body.qualification || "").trim(),
+    experience: String(body.experience || "").trim(),
+
+    minSalary: parseOptionalNumber(body.minSalary),
+    maxSalary: parseOptionalNumber(body.maxSalary),
+
+    vacancies: Math.max(1, Number(body.vacancies) || 1),
+
+    interviewDate: String(body.interviewDate || "").trim(),
+    startTime: String(body.startTime || "").trim(),
+    endTime: String(body.endTime || "").trim(),
+
+    city: String(body.city || "").trim(),
+    area: String(body.area || "").trim(),
+    state: String(body.state || "").trim(),
+    address: String(body.address || "").trim(),
+
+    contactPerson: String(
+      body.contactPerson || recruiter.name || ""
+    ).trim(),
+
+    contactEmail: String(
+      body.contactEmail || recruiter.email || ""
+    ).trim(),
+
+    contactPhone: String(
+      body.contactPhone || recruiter.phone || ""
+    ).trim(),
+
+    instructions: String(body.instructions || "").trim(),
+  };
+}
+
+// ============================================
+// WALK-IN DRIVE HELPERS
+// ============================================
+
+// Get today's date in India as YYYY-MM-DD.
+// This avoids UTC date shifts.
+const getIndiaToday = () => {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+
+  const values = {};
+  parts.forEach((part) => {
+    if (part.type !== "literal") {
+      values[part.type] = part.value;
+    }
+  });
+
+  return `${values.year}-${values.month}-${values.day}`;
+};
+
+// Mark drives expired only after their interview date has passed.
+const expireOldWalkInDrives = async () => {
+  const today = getIndiaToday();
+
+  await WalkInDrive.updateMany(
+    {
+      status: "published",
+      interviewDate: { $lt: today },
+    },
+    {
+      $set: { status: "expired" },
+    }
+  );
+};
+
+// Return a consistent drive response.
+const formatWalkInDrive = (drive, applicationCount = 0) => {
+  const item = drive.toObject ? drive.toObject() : drive;
+
+  return {
+    ...item,
+    applicationCount,
+    companyLogoUrl: item.companyLogo
+  ? getMediaPublicUrl(item.companyLogo)
+  : "",
+  };
+};
+
+// ============================================
+// RECRUITER: UPLOAD WALK-IN COMPANY LOGO
+// ============================================
+
+app.post(
+  "/api/recruiter/walkin/upload-logo",
+  authMiddleware,
+  recruiterOnly,
+  upload.single("logo"),
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          message: "Please select a company logo.",
+        });
+      }
+
+      const result = await uploadToR2(
+        req.file.buffer,
+        "gronxtiy/walkin/company-logos",
+        "jobImage",
+        req.file.mimetype
+      );
+
+      return res.json({
+        message: "Company logo uploaded successfully.",
+        key: result.key,
+        url: getMediaPublicUrl(result.key),
+      });
+    } catch (error) {
+      console.error("Walk-in logo upload error:", error);
+
+      return res.status(500).json({
+        message: error.message || "Failed to upload company logo.",
+      });
+    }
+  }
+);
+
+// ============================================
+// RECRUITER: CREATE WALK-IN DRIVE
+// ============================================
+
+app.post(
+  "/api/recruiter/walkin",
+  authMiddleware,
+  recruiterOnly,
+  async (req, res) => {
+    try {
+      const {
+        companyName,
+        companyLogo,
+        jobTitle,
+        description,
+        skills,
+        qualification,
+        experience,
+        minSalary,
+        maxSalary,
+        vacancies,
+        interviewDate,
+        startTime,
+        endTime,
+        city,
+        area,
+        state,
+        address,
+        contactPerson,
+        contactEmail,
+        contactPhone,
+        instructions,
+        status,
+      } = req.body;
+
+      const driveStatus = status === "published" ? "published" : "draft";
+
+      if (
+        driveStatus === "published" &&
+        (!companyName ||
+          !jobTitle ||
+          !description ||
+          !interviewDate ||
+          !startTime ||
+          !endTime ||
+          !city ||
+          !address)
+      ) {
+        return res.status(400).json({
+          message:
+            "Company name, job title, description, interview date, interview time, city and address are required to publish.",
+        });
+      }
+
+      if (
+  driveStatus === "published" &&
+  interviewDate < getTodayDate()
+) {
+        return res.status(400).json({
+          message: "Interview date cannot be in the past.",
+        });
+      }
+
+      const drive = await WalkInDrive.create({
+        recruiterId: req.user.id,
+        companyName: companyName || "",
+        companyLogo: companyLogo || "",
+        jobTitle: jobTitle || "",
+        description: description || "",
+        skills: Array.isArray(skills)
+          ? skills
+          : typeof skills === "string"
+            ? skills.split(",").map((skill) => skill.trim()).filter(Boolean)
+            : [],
+        qualification: qualification || "",
+        experience: experience || "",
+        minSalary:
+          minSalary === "" || minSalary == null
+            ? null
+            : Number(minSalary),
+        maxSalary:
+          maxSalary === "" || maxSalary == null
+            ? null
+            : Number(maxSalary),
+        vacancies: Number(vacancies) > 0 ? Number(vacancies) : 1,
+        interviewDate: interviewDate || "",
+        startTime: startTime || "",
+        endTime: endTime || "",
+        city: city || "",
+        area: area || "",
+        state: state || "",
+        address: address || "",
+        contactPerson: contactPerson || "",
+        contactEmail: contactEmail || "",
+        contactPhone: contactPhone || "",
+        instructions: instructions || "",
+        status: driveStatus,
+      });
+
+      return res.status(201).json({
+        message:
+          driveStatus === "published"
+            ? "Walk-in drive published successfully."
+            : "Walk-in drive saved as draft.",
+        drive: serializeDrive(drive),
+      });
+    } catch (error) {
+      console.error("Create walk-in drive error:", error);
+
+      return res.status(500).json({
+        message: error.message || "Failed to create walk-in drive.",
+      });
+    }
+  }
+);
+
+// ============================================
+// RECRUITER: GET MY WALK-IN DRIVES
+// ============================================
+
+app.get(
+  "/api/recruiter/walkin",
+  authMiddleware,
+  recruiterOnly,
+  async (req, res) => {
+    try {
+      await expireOldWalkInDrives();
+
+      const drives = await WalkInDrive.find({
+        recruiterId: req.user.id,
+      }).sort({ createdAt: -1 });
+
+      const driveIds = drives.map((drive) => drive._id);
+
+      const counts = await WalkInApplication.aggregate([
+        {
+          $match: {
+            walkInDriveId: { $in: driveIds },
+          },
+        },
+        {
+          $group: {
+            _id: "$walkInDriveId",
+            count: { $sum: 1 },
+          },
+        },
+      ]);
+
+      const countMap = new Map(
+        counts.map((item) => [String(item._id), item.count])
+      );
+
+      return res.json({
+        drives: drives.map((drive) =>
+          formatWalkInDrive(
+            drive,
+            countMap.get(String(drive._id)) || 0
+          )
+        ),
+      });
+    } catch (error) {
+      console.error("Get recruiter walk-ins error:", error);
+
+      return res.status(500).json({
+        message: "Failed to load your walk-in drives.",
+      });
+    }
+  }
+);
+
+// ============================================
+// RECRUITER: UPDATE WALK-IN DRIVE
+// ============================================
+
+app.put(
+  "/api/recruiter/walkin/:id",
+  authMiddleware,
+  recruiterOnly,
+  async (req, res) => {
+    try {
+      const drive = await WalkInDrive.findOne({
+        _id: req.params.id,
+        recruiterId: req.user.id,
+      });
+
+      if (!drive) {
+        return res.status(404).json({
+          message: "Walk-in drive not found.",
+        });
+      }
+
+      const allowedFields = [
+        "companyName",
+        "companyLogo",
+        "jobTitle",
+        "description",
+        "skills",
+        "qualification",
+        "experience",
+        "minSalary",
+        "maxSalary",
+        "vacancies",
+        "interviewDate",
+        "startTime",
+        "endTime",
+        "city",
+        "area",
+        "state",
+        "address",
+        "contactPerson",
+        "contactEmail",
+        "contactPhone",
+        "instructions",
+      ];
+
+      allowedFields.forEach((field) => {
+        if (req.body[field] !== undefined) {
+          drive[field] = req.body[field];
+        }
+      });
+
+      if (typeof drive.skills === "string") {
+        drive.skills = drive.skills
+          .split(",")
+          .map((skill) => skill.trim())
+          .filter(Boolean);
+      }
+
+      if (req.body.status !== undefined) {
+        if (!["draft", "published"].includes(req.body.status)) {
+          return res.status(400).json({
+            message: "Invalid walk-in drive status.",
+          });
+        }
+
+        drive.status = req.body.status;
+      }
+
+      if (
+        drive.status === "published" &&
+        (!drive.companyName ||
+          !drive.jobTitle ||
+          !drive.description ||
+          !drive.interviewDate ||
+          !drive.startTime ||
+          !drive.endTime ||
+          !drive.city ||
+          !drive.address)
+      ) {
+        return res.status(400).json({
+          message: "Please complete all required fields before publishing.",
+        });
+      }
+
+      if (
+        drive.status === "published" &&
+        drive.interviewDate < getIndiaToday()
+      ) {
+        return res.status(400).json({
+          message: "Interview date cannot be in the past.",
+        });
+      }
+
+      await drive.save();
+
+      return res.json({
+        message: "Walk-in drive updated successfully.",
+        drive: serializeDrive(drive),
+      });
+    } catch (error) {
+      console.error("Update walk-in drive error:", error);
+
+      return res.status(500).json({
+        message: error.message || "Failed to update walk-in drive.",
+      });
+    }
+  }
+);
+
+// ============================================
+// RECRUITER: DELETE WALK-IN DRIVE
+// ============================================
+
+app.delete(
+  "/api/recruiter/walkin/:id",
+  authMiddleware,
+  recruiterOnly,
+  async (req, res) => {
+    try {
+      const drive = await WalkInDrive.findOneAndDelete({
+        _id: req.params.id,
+        recruiterId: req.user.id,
+      });
+
+      if (!drive) {
+        return res.status(404).json({
+          message: "Walk-in drive not found.",
+        });
+      }
+
+      await WalkInApplication.deleteMany({
+        walkInDriveId: drive._id,
+      });
+
+      return res.json({
+        message: "Walk-in drive deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Delete walk-in drive error:", error);
+
+      return res.status(500).json({
+        message: "Failed to delete walk-in drive.",
+      });
+    }
+  }
+);
+
+// ============================================
+// RECRUITER: GET APPLICATIONS FOR ONE DRIVE
+// ============================================
+
+app.get(
+  "/api/recruiter/walkin/:id/applications",
+  authMiddleware,
+  recruiterOnly,
+  async (req, res) => {
+    try {
+      const drive = await WalkInDrive.findOne({
+        _id: req.params.id,
+        recruiterId: req.user.id,
+      });
+
+      if (!drive) {
+        return res.status(404).json({
+          message: "Walk-in drive not found.",
+        });
+      }
+
+      const applications = await WalkInApplication.find({
+        walkInDriveId: drive._id,
+      })
+        .populate(
+          "studentId",
+          "name email phoneNumber headline location skills mainSkills avatar"
+        )
+        .sort({ appliedAt: -1 });
+
+      return res.json({
+        drive: formatWalkInDrive(drive),
+        applications,
+      });
+    } catch (error) {
+      console.error("Get walk-in applications error:", error);
+
+      return res.status(500).json({
+        message: "Failed to load walk-in applications.",
+      });
+    }
+  }
+);
+
+// ============================================
+// RECRUITER: CHANGE APPLICATION STATUS
+// ============================================
+
+app.put(
+  "/api/recruiter/walkin/applications/:applicationId/status",
+  authMiddleware,
+  recruiterOnly,
+  async (req, res) => {
+    try {
+      const { status, recruiterNote } = req.body;
+
+      if (!["pending", "shortlisted", "rejected"].includes(status)) {
+        return res.status(400).json({
+          message: "Invalid application status.",
+        });
+      }
+
+      const application = await WalkInApplication.findById(
+        req.params.applicationId
+      );
+
+      if (!application) {
+        return res.status(404).json({
+          message: "Application not found.",
+        });
+      }
+
+      const drive = await WalkInDrive.findOne({
+        _id: application.walkInDriveId,
+        recruiterId: req.user.id,
+      });
+
+      if (!drive) {
+        return res.status(403).json({
+          message: "You cannot update this application.",
+        });
+      }
+
+      application.status = status;
+
+      if (recruiterNote !== undefined) {
+        application.recruiterNote = recruiterNote;
+      }
+
+      await application.save();
+
+      return res.json({
+        message: "Application status updated successfully.",
+        application,
+      });
+    } catch (error) {
+      console.error("Update walk-in application error:", error);
+
+      return res.status(500).json({
+        message: "Failed to update application status.",
+      });
+    }
+  }
+);
+
+// ============================================
+// STUDENT: BROWSE PUBLISHED WALK-IN DRIVES
+// ============================================
+
+app.get(
+  "/api/student/walkin",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      await expireOldWalkInDrives();
+
+      const {
+        search = "",
+        city = "",
+        date = "all",
+      } = req.query;
+
+      const today = getIndiaToday();
+
+      const filter = {
+        status: "published",
+        interviewDate: { $gte: today },
+      };
+
+      if (city && city !== "all") {
+        filter.city = {
+          $regex: `^${String(city).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`,
+          $options: "i",
+        };
+      }
+
+      if (date === "today") {
+        filter.interviewDate = today;
+      } else if (date === "tomorrow") {
+        const tomorrowDate = new Date(`${today}T00:00:00+05:30`);
+        tomorrowDate.setDate(tomorrowDate.getDate() + 1);
+
+        const parts = new Intl.DateTimeFormat("en-CA", {
+          timeZone: "Asia/Kolkata",
+          year: "numeric",
+          month: "2-digit",
+          day: "2-digit",
+        }).format(tomorrowDate);
+
+        filter.interviewDate = parts;
+      } else if (date === "upcoming") {
+        filter.interviewDate = { $gt: today };
+      }
+
+      if (search.trim()) {
+        const safeSearch = String(search).replace(
+          /[.*+?^${}()|[\]\\]/g,
+          "\\$&"
+        );
+
+        filter.$or = [
+          { jobTitle: { $regex: safeSearch, $options: "i" } },
+          { companyName: { $regex: safeSearch, $options: "i" } },
+          { city: { $regex: safeSearch, $options: "i" } },
+          { area: { $regex: safeSearch, $options: "i" } },
+          { skills: { $regex: safeSearch, $options: "i" } },
+        ];
+      }
+
+      const drives = await WalkInDrive.find(filter)
+        .sort({ interviewDate: 1, createdAt: -1 });
+
+      const driveIds = drives.map((drive) => drive._id);
+
+      const myApplications = await WalkInApplication.find({
+        studentId: req.user.id,
+        walkInDriveId: { $in: driveIds },
+      }).select("walkInDriveId status");
+
+      const appliedMap = new Map(
+        myApplications.map((application) => [
+          String(application.walkInDriveId),
+          application,
+        ])
+      );
+
+      return res.json({
+        drives: drives.map((drive) => ({
+          ...formatWalkInDrive(drive),
+          hasApplied: appliedMap.has(String(drive._id)),
+          myApplicationStatus:
+            appliedMap.get(String(drive._id))?.status || null,
+        })),
+      });
+    } catch (error) {
+      console.error("Browse walk-in drives error:", error);
+
+      return res.status(500).json({
+        message: "Failed to load walk-in drives.",
+      });
+    }
+  }
+);
+
+// ============================================
+// STUDENT: GET DYNAMIC WALK-IN LOCATIONS
+// ============================================
+
+app.get(
+  "/api/student/walkin/locations",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      await expireOldWalkInDrives();
+
+      const today = getIndiaToday();
+
+      const locations = await WalkInDrive.distinct("city", {
+        status: "published",
+        interviewDate: { $gte: today },
+        city: { $nin: ["", null] },
+      });
+
+      return res.json({
+        locations: locations.sort((a, b) =>
+          a.localeCompare(b)
+        ),
+      });
+    } catch (error) {
+      console.error("Get walk-in locations error:", error);
+
+      return res.status(500).json({
+        message: "Failed to load walk-in locations.",
+      });
+    }
+  }
+);
+
+// ============================================
+// STUDENT: APPLY FOR A WALK-IN DRIVE
+// ============================================
+
+app.post(
+  "/api/student/walkin/:id/apply",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      await expireOldWalkInDrives();
+
+      const drive = await WalkInDrive.findOne({
+        _id: req.params.id,
+        status: "published",
+        interviewDate: { $gte: getIndiaToday() },
+      });
+
+      if (!drive) {
+        return res.status(404).json({
+          message: "This walk-in drive is no longer available.",
+        });
+      }
+
+      const existingApplication = await WalkInApplication.findOne({
+        walkInDriveId: drive._id,
+        studentId: req.user.id,
+      });
+
+      if (existingApplication) {
+        return res.status(409).json({
+          message: "You have already applied for this walk-in drive.",
+          application: existingApplication,
+        });
+      }
+
+      const application = await WalkInApplication.create({
+        walkInDriveId: drive._id,
+        studentId: req.user.id,
+      });
+
+      return res.status(201).json({
+        message: "You applied for this walk-in drive successfully.",
+        application,
+      });
+    } catch (error) {
+      // The unique index also protects against two applications
+      // being submitted at almost the same time.
+      if (error.code === 11000) {
+        return res.status(409).json({
+          message: "You have already applied for this walk-in drive.",
+        });
+      }
+
+      console.error("Apply for walk-in drive error:", error);
+
+      return res.status(500).json({
+        message: "Failed to apply for this walk-in drive.",
+      });
+    }
+  }
+);
+
+// ============================================
+// STUDENT: MY WALK-IN APPLICATIONS
+// ============================================
+
+app.get(
+  "/api/student/walkin/my-applications",
+  authMiddleware,
+  studentOnly,
+  async (req, res) => {
+    try {
+      const applications = await WalkInApplication.find({
+        studentId: req.user.id,
+      })
+        .populate("walkInDriveId")
+        .sort({ appliedAt: -1 });
+
+      return res.json({
+        applications: applications.map((application) => {
+          const item = application.toObject();
+
+          if (item.walkInDriveId) {
+            item.walkInDriveId = formatWalkInDrive(
+              item.walkInDriveId
+            );
+          }
+
+          return item;
+        }),
+      });
+    } catch (error) {
+      console.error("Get my walk-in applications error:", error);
+
+      return res.status(500).json({
+        message: "Failed to load your walk-in applications.",
+      });
+    }
+  }
+);
 
 
 
